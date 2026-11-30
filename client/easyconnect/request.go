@@ -34,121 +34,79 @@ var errTOTPRequired = errors.New("TOTP required")
 var errCertRequired = errors.New("cert required")
 var errNotFound = errors.New("not found")
 
-func (c *Client) requestTwfID(graphCodeFile string) error {
-	err := c.loginAuthAndPsw(graphCodeFile)
-	if err != nil {
-		if errors.Is(err, errSMSRequired) {
+func (c *Client) requestTwfID(graphCodeFile string) (err error) {
+	// login_auth issues a provisional ID. Never reuse it as an authenticated
+	// session after a failed, canceled, or pending login.
+	defer func() {
+		if err != nil {
+			c.twfID = ""
+		}
+	}()
+	err = c.loginAuthAndPsw(graphCodeFile)
+	hidRegistrationAttempted := false
+	for step := 0; err != nil && step < 8; step++ {
+		switch {
+		case errors.Is(err, errSMSRequired):
 			err = c.loginSMS()
-			if err != nil {
-				return err
-			}
-		} else if errors.Is(err, errTOTPRequired) {
+		case errors.Is(err, errTOTPRequired):
 			err = c.loginTOTP()
-			if err != nil {
-				return err
-			}
-		} else if errors.Is(err, errCertRequired) {
+		case errors.Is(err, errCertRequired):
 			err = c.loginCert()
-			if err != nil {
-				return err
-			}
-		} else {
+		case errors.Is(err, errHIDRequired):
+			err = c.loginHID(&hidRegistrationAttempted)
+		default:
 			return err
 		}
 	}
-
-	return nil
+	if errors.Is(err, errSMSRequired) || errors.Is(err, errTOTPRequired) || errors.Is(err, errCertRequired) || errors.Is(err, errHIDRequired) {
+		return fmt.Errorf("too many authentication steps: %w", err)
+	}
+	return err
 }
 
 func (c *Client) loginAuthAndPsw(graphCodeFile string) error {
-	// First we request the TwfID from server
-	addr := "https://" + c.server + "/por/login_auth.csp?apiversion=1"
-	log.Printf("Request: %s", addr)
-
-	req, err := http.NewRequestWithContext(c.lifecycleCtx, http.MethodGet, addr, nil)
+	auth, err := c.requestAuth(c.lifecycleCtx, "/por/login_auth.csp?apiversion=1", nil)
 	if err != nil {
 		return err
 	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		debug.PrintStack()
-		return err
+	if auth.ErrorCode != "" && auth.ErrorCode != "1" {
+		return auth.failure("authentication initialization")
 	}
-
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-
-	var buf bytes.Buffer
-	_, err = io.Copy(&buf, resp.Body)
-	if err != nil {
-		return err
+	if auth.TwfID == "" || auth.RSAKey == "" {
+		return errors.New("authentication initialization is missing TWFID or RSA key")
 	}
-
-	log.DebugPrintln("Response:", buf.String())
-
-	vpnMatch := regexp.MustCompile(`<VPNVERSION>(.*)</VPNVERSION>`).FindSubmatch(buf.Bytes())
-	if vpnMatch != nil {
-		log.Printf("VPN server version: %s", string(vpnMatch[1]))
+	c.twfID = auth.TwfID
+	if auth.VPNVersion != "" {
+		log.Printf("VPN server version: %s", auth.VPNVersion)
 	}
-
-	c.twfID = string(regexp.MustCompile(`<TwfID>(.*)</TwfID>`).FindSubmatch(buf.Bytes())[1])
-	log.Printf("TWFID: %s", c.twfID)
-
-	rsaKey := string(regexp.MustCompile(`<RSA_ENCRYPT_KEY>(.*)</RSA_ENCRYPT_KEY>`).FindSubmatch(buf.Bytes())[1])
-	log.Printf("RSA key: %s", rsaKey)
-
-	rsaExpMatch := regexp.MustCompile(`<RSA_ENCRYPT_EXP>(.*)</RSA_ENCRYPT_EXP>`).FindSubmatch(buf.Bytes())
-	rsaExp := ""
-	if rsaExpMatch != nil {
-		rsaExp = string(rsaExpMatch[1])
-	} else {
-		log.Printf("Warning: No RSA_ENCRYPT_EXP, using default")
-		rsaExp = "65537"
+	exponent := 65537
+	if auth.RSAExponent != "" {
+		exponent, err = strconv.Atoi(auth.RSAExponent)
+		if err != nil || exponent < 3 || exponent%2 == 0 {
+			return errors.New("invalid authentication RSA exponent")
+		}
 	}
-	log.Printf("RSA exp: %s", rsaExp)
-
-	csrfMatch := regexp.MustCompile(`<CSRF_RAND_CODE>(.*)</CSRF_RAND_CODE>`).FindSubmatch(buf.Bytes())
-	csrfCode := ""
+	modulus, ok := new(big.Int).SetString(auth.RSAKey, 16)
+	if !ok || modulus.Sign() <= 0 {
+		return errors.New("invalid authentication RSA modulus")
+	}
 	password := c.password
-	if csrfMatch != nil {
-		csrfCode = string(csrfMatch[1])
-		log.Printf("CSRF Code: %s", csrfCode)
-		password += "_" + csrfCode
-	} else {
-		log.Printf("Warning: No CSRF rand code")
+	if auth.CSRFRandCode != "" {
+		password += "_" + auth.CSRFRandCode
 	}
-
-	pubKey := rsa.PublicKey{}
-	pubKey.E, _ = strconv.Atoi(rsaExp)
-	modulus := big.Int{}
-	modulus.SetString(rsaKey, 16)
-	pubKey.N = &modulus
-
-	encryptedPassword, err := rsa.EncryptPKCS1v15(rand.Reader, &pubKey, []byte(password))
+	encryptedPassword, err := rsa.EncryptPKCS1v15(rand.Reader, &rsa.PublicKey{N: modulus, E: exponent}, []byte(password))
 	if err != nil {
 		return err
 	}
-	encryptedPasswordHex := hex.EncodeToString(encryptedPassword)
-
-	rndImgMatch := regexp.MustCompile(`<RndImg>(.*)</RndImg>`).FindSubmatch(buf.Bytes())[1]
-	rndImg := "0"
-	if rndImgMatch != nil {
-		rndImg = string(rndImgMatch)
-	}
-
 	randCode := ""
-	if rndImg == "1" {
-		addr = "https://" + c.server + "/por/rand_code.csp?apiversion=1"
-		log.Printf("Request: %s", addr)
-		req, err := http.NewRequestWithContext(c.lifecycleCtx, http.MethodGet, addr, nil)
+	if auth.RandomImage == "1" {
+		req, err := http.NewRequestWithContext(c.lifecycleCtx, http.MethodGet, "https://"+c.server+"/por/rand_code.csp?apiversion=1", nil)
 		if err != nil {
 			return err
 		}
 		req.Header.Set("Cookie", "TWFID="+c.twfID)
 		req.Header.Set("User-Agent", "EasyConnect_windows")
-
-		resp, err = c.httpClient.Do(req)
+		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			return err
 		}
@@ -157,11 +115,11 @@ func (c *Client) loginAuthAndPsw(graphCodeFile string) error {
 		if readErr != nil {
 			return readErr
 		}
-
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("captcha request: HTTP %d", resp.StatusCode)
+		}
 		challenge := authchallenge.TextCaptchaChallenge{
-			Image:      captchaImage,
-			OutputPath: graphCodeFile,
-			Message:    "Please enter rand code:",
+			Image: captchaImage, OutputPath: graphCodeFile, Message: "Please enter rand code:",
 		}
 		captchaResponse, err := c.challengeHandler.HandleTextCaptcha(challenge)
 		if err != nil {
@@ -172,76 +130,19 @@ func (c *Client) loginAuthAndPsw(graphCodeFile string) error {
 		}
 		randCode = captchaResponse.Code
 	}
-
-	addr = "https://" + c.server + "/por/login_psw.csp?anti_replay=1&encrypt=1&type=cs"
-	log.Printf("Request: %s", addr)
-
 	form := url.Values{
 		"svpn_rand_code":    {randCode},
-		"mitm":              {""},
-		"svpn_req_randcode": {csrfCode},
+		"mitm":              {""}, // Retain the legacy field alongside the portal's name.
+		"mitm_result":       {""},
+		"svpn_req_randcode": {auth.CSRFRandCode},
 		"svpn_name":         {c.username},
-		"svpn_password":     {encryptedPasswordHex},
+		"svpn_password":     {hex.EncodeToString(encryptedPassword)},
 	}
-
-	req, err = http.NewRequestWithContext(c.lifecycleCtx, http.MethodPost, addr, strings.NewReader(form.Encode()))
+	reply, err := c.requestAuth(c.lifecycleCtx, "/por/login_psw.csp?anti_replay=1&encrypt=1&type=cs&apiversion=1", form)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Cookie", "TWFID="+c.twfID)
-	req.Header.Set("User-Agent", "EasyConnect_windows")
-
-	resp, err = c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-
-	buf.Reset()
-	_, err = io.Copy(&buf, resp.Body)
-	if err != nil {
-		return err
-	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-
-	if strings.Contains(buf.String(), "<NextService>auth/sms</NextService>") || strings.Contains(buf.String(), "<NextAuth>2</NextAuth>") {
-		log.Print("SMS code required")
-
-		return errSMSRequired
-	}
-
-	if strings.Contains(buf.String(), "<NextService>auth/token</NextService>") || strings.Contains(buf.String(), "<NextAuth>7</NextAuth>") {
-		log.Print("TOTP required")
-
-		return errTOTPRequired
-	}
-
-	if strings.Contains(buf.String(), "<NextAuth>0</NextAuth>") {
-		log.Print("Cert required")
-
-		return errCertRequired
-	}
-
-	if strings.Contains(buf.String(), "<NextAuth>-1</NextAuth>") || !strings.Contains(buf.String(), "<NextAuth>") {
-		log.Print("No NextAuth found")
-	} else {
-		return errors.New("Not implemented auth: " + buf.String())
-	}
-
-	if !strings.Contains(buf.String(), "<Result>1</Result>") {
-		return errors.New("Login failed: " + buf.String())
-	}
-
-	twfIDMatch := regexp.MustCompile(`<TwfID>(.*)</TwfID>`).FindSubmatch(buf.Bytes())
-	if twfIDMatch != nil {
-		c.twfID = string(twfIDMatch[1])
-		log.Printf("Update TWFID: %s", c.twfID)
-	}
-
-	log.Printf("TWFID has been authorized")
-
-	return nil
+	return c.handleAuthResponse(reply)
 }
 
 func (c *Client) loginSMS() error {
@@ -294,6 +195,7 @@ func (c *Client) loginSMS() error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Cookie", "TWFID="+c.twfID)
 	req.Header.Set("User-Agent", "EasyConnect_windows")
 
@@ -311,7 +213,9 @@ func (c *Client) loginSMS() error {
 		_ = Body.Close()
 	}(resp.Body)
 
-	log.DebugPrintf("SMS verification response: %s", buf.String())
+	if handled, err := c.continueAuth(buf.Bytes()); handled {
+		return err
+	}
 
 	if !strings.Contains(buf.String(), "Auth sms suc") && !strings.Contains(buf.String(), "欢迎访问") {
 		debug.PrintStack()
@@ -356,6 +260,7 @@ func (c *Client) loginTOTP() error {
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Cookie", "TWFID="+c.twfID)
 	req.Header.Set("User-Agent", "EasyConnect_windows")
 
@@ -373,6 +278,10 @@ func (c *Client) loginTOTP() error {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
+
+	if handled, err := c.continueAuth(buf.Bytes()); handled {
+		return err
+	}
 
 	if !strings.Contains(buf.String(), "Totp auth succ") {
 		debug.PrintStack()
@@ -445,6 +354,10 @@ func (c *Client) loginCert() error {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
+
+	if handled, err := c.continueAuth(buf.Bytes()); handled {
+		return err
+	}
 
 	response := buf.String()
 	certSuccess := strings.Contains(response, "<Result>1</Result>") ||

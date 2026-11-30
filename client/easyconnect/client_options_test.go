@@ -24,6 +24,7 @@ func TestNewClientMapsOptions(t *testing.T) {
 			TOTPSecret:    "totp-secret",
 			Certificate:   certificate,
 			GraphCodeFile: "graph-code.txt",
+			HID:           testHIDOptions(),
 		},
 		SessionID:     "session-id",
 		TestMultiLine: true,
@@ -42,6 +43,9 @@ func TestNewClientMapsOptions(t *testing.T) {
 	}
 	if c.totpSecret != "totp-secret" || c.graphCodeFile != "graph-code.txt" {
 		t.Fatal("authentication options were not mapped")
+	}
+	if c.hid != testHIDOptions() {
+		t.Fatal("hardware ID options were not mapped")
 	}
 	if !reflect.DeepEqual(c.tlsCert.Certificate, certificate.Certificate) {
 		t.Fatal("certificate option was not mapped")

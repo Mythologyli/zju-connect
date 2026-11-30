@@ -104,6 +104,11 @@ func main() {
 				TOTPSecret:    conf.TOTPSecret,
 				Certificate:   tlsCert,
 				GraphCodeFile: conf.GraphCodeFile,
+				HID: easyconnectclient.HIDOptions{
+					MACAddress: conf.HIDMAC,
+					Hostname:   conf.HIDHostname,
+					Register:   conf.HIDRegister,
+				},
 			},
 			SessionID:     conf.TwfID,
 			TestMultiLine: !conf.DisableMultiLine,

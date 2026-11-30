@@ -195,6 +195,14 @@ The old `disable_zju_dns` and `zju_dns_server` names, including their command-li
 
 + `twf-id`: twfID login, for debugging purposes, generally no need to add this argument
 
++ `hid-mac`: MAC address for hardware authentication, with colon or hyphen separators. The device fingerprint is generated automatically.
+
++ `hid-hostname`: Hostname for hardware authentication; defaults to the local system hostname.
+
++ `hid-register`: Apply for device binding when registration is required. Disabled by default.
+
+When the gateway requires hardware authentication, omitting `hid-mac` displays an approval/authentication prompt. To apply, add `-hid-mac 02-00-00-00-00-01 -hid-register`, replacing the example MAC with your device's address. A submitted or pending application returns its status immediately. Run again with the same MAC to check approval or connect after approval; the client does not wait or poll.
+
 #### aTrust Related Arguments
 
 + `auth-type`: aTrust login authentication type, supports `auth/psw` (password), `auth/cas` (CAS), `auth/smsCheckCode` (SMS verification code), default is auto detected.
