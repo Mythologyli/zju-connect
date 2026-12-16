@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	UserAgent    = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) aTrustTray/2.4.10.50 Chrome/83.0.4103.94 Electron/9.0.2 Safari/537.36 aTrustTray-Linux-Plat-Ubuntu-x64 SPCClientType"
-	maxAttempts  = 5
-	maxAuthSteps = 8
+	clientVersion = "2.4.10.50"
+	UserAgent     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) aTrustTray/" + clientVersion + " Chrome/83.0.4103.94 Electron/9.0.2 Safari/537.36 aTrustTray-Linux-Plat-Ubuntu-x64 SPCClientType"
+	maxAttempts   = 5
+	maxAuthSteps  = 8
 )
 
 var sharedParams = url.Values{
@@ -194,10 +195,7 @@ type LoginResult struct {
 	Username string
 	SID      string
 	Cookies  []Cookie
-	// SignKey is the anti-MITM derived request signature key. Official
-	// clients use it to sign tunnel auth requests; gateways with
-	// verifyInterfaceSig enabled reject requests signed otherwise.
-	SignKey string
+	SignKey  string
 }
 
 type LoginMethod interface {

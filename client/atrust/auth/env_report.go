@@ -5,11 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"os"
-	"runtime"
-	"strings"
 
 	"github.com/mythologyli/zju-connect/log"
 )
@@ -19,9 +15,6 @@ import (
 // /controller/v1/public/endpointStrategy. Gateways that enforce trusted
 // endpoints reject the later authCheck step otherwise (code 75500503: "The
 // client is not installed, or login in web-only mode is performed").
-
-// clientVersionForEnv must stay consistent with UserAgent.
-const clientVersionForEnv = "2.4.10.50"
 
 type endpointStrategyItem struct {
 	Name   string          `json:"name"`
@@ -94,10 +87,9 @@ type clientEnvReport struct {
 	Timing   string         `json:"timing"`
 }
 
-// reportClientEnv posts the desktop-client-style endpoint report. It mirrors
-// the flat key layout the official client sends:
+// reportClientEnv posts the desktop-client-style endpoint report:
 //
-//	{"deviceId":..., "accessIp":"", "env":{"endpoint.os.hostname":...,
+//	{"deviceId":..., "accessIp":"", "env":{"endpoint.device_id":...,
 //	 "endpoint.function.<check>.<bindId>":false, ...}, "failure":[],
 //	 "ticket":..., "timing":"pre-login"}
 func (s *Session) reportClientEnv(timing, ticket string, strategy *endpointStrategyData) error {
@@ -199,34 +191,22 @@ func (s *Session) reportEnvAfterAuth(strategy *endpointStrategyData) error {
 	return s.reportEnv()
 }
 
-// clientEnvFingerprint builds the flat env map reported by desktop clients:
-// the fixed endpoint.* variables plus one boolean per strategy check item.
+// clientEnvFingerprint builds the flat env map reported to gateways. Only
+// fields that gateways actually inspect are included: the strategy checks
+// the server explicitly requested, plus static identification that the
+// client already exposes elsewhere (device ID and MAC addresses are sent by
+// the browser-layout report as well, the client version matches UserAgent,
+// and device type / sandbox type are constants). The desktop client also
+// reports hostname, LAN addresses, OS version, hardware model and security
+// software state; those are dashboard-only information and are deliberately
+// omitted for privacy.
 func (s *Session) clientEnvFingerprint(strategy *endpointStrategyData) map[string]any {
 	env := map[string]any{
-		"endpoint.os.hostname":                   clientHostname(),
-		"endpoint.device_model":                  "PC",
-		"endpoint.device_id":                     s.deviceID,
-		"endpoint.atrust_client.version":         clientVersionForEnv,
-		"endpoint.mac_addresses":                 s.macAddresses,
-		"endpoint.client_ips":                    clientIPs(),
-		"endpoint.domain_name":                   "",
-		"endpoint.os.family":                     clientOSFamily(),
-		"endpoint.os.version":                    clientOSVersion(),
-		"endpoint.os.arch":                       runtime.GOARCH,
-		"endpoint.security.is_firewall_enabled":  false,
-		"endpoint.device.type":                   "PC",
-		"endpoint.security.is_antivirus_enabled": false,
-		"endpoint.security.is_domain":            false,
-		"endpoint.antivirus.is_latest":           false,
-		"endpoint.sandboxType":                   "None",
-		"endpoint.edr_agentid":                   "",
-		"endpoint.os.sub_os":                     clientOSFamily(),
-		"endpoint.device_brand":                  "",
-		"endpoint.uem_client.version":            clientVersionForEnv,
-		"endpoint.uem_client.secure_events":      []any{},
-		"endpoint.uem_client.application.skip_check_sandbox_web_resource":          false,
-		"endpoint.uem_client.application.skip_check_platform_sandbox_web_resource": false,
-		"endpoint.uem_client.application.skip_check_virtualnet_web_resource":       false,
+		"endpoint.device_id":             s.deviceID,
+		"endpoint.mac_addresses":         s.macAddresses,
+		"endpoint.atrust_client.version": clientVersion,
+		"endpoint.device.type":           "PC",
+		"endpoint.sandboxType":           "None",
 	}
 
 	if strategy != nil {
@@ -242,57 +222,4 @@ func (s *Session) clientEnvFingerprint(strategy *endpointStrategyData) map[strin
 	}
 
 	return env
-}
-
-func clientHostname() string {
-	hostname, err := os.Hostname()
-	if err != nil || hostname == "" {
-		return "localhost"
-	}
-	return hostname
-}
-
-func clientIPs() []string {
-	addresses, err := net.InterfaceAddrs()
-	if err != nil {
-		return []string{"127.0.0.1"}
-	}
-
-	ips := make([]string, 0, len(addresses))
-	for _, address := range addresses {
-		if network, ok := address.(*net.IPNet); ok && !network.IP.IsLoopback() && network.IP.To4() != nil {
-			ips = append(ips, network.IP.String())
-		}
-	}
-	if len(ips) == 0 {
-		ips = append(ips, "127.0.0.1")
-	}
-	return ips
-}
-
-func clientOSFamily() string {
-	switch runtime.GOOS {
-	case "darwin":
-		return "macOS"
-	case "windows":
-		return "Windows"
-	default:
-		return "Linux"
-	}
-}
-
-func clientOSVersion() string {
-	if runtime.GOOS != "linux" {
-		return ""
-	}
-	data, err := os.ReadFile("/etc/os-release")
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if value, found := strings.CutPrefix(line, "VERSION_ID="); found {
-			return strings.Trim(value, `"`)
-		}
-	}
-	return ""
 }

@@ -33,10 +33,9 @@ func TestClientEnvFingerprintIncludesStrategyItems(t *testing.T) {
 	env := session.clientEnvFingerprint(strategy)
 
 	for _, key := range []string{
-		"endpoint.os.hostname",
 		"endpoint.device_id",
 		"endpoint.mac_addresses",
-		"endpoint.os.family",
+		"endpoint.atrust_client.version",
 		"endpoint.device.type",
 		"endpoint.sandboxType",
 	} {
@@ -47,6 +46,20 @@ func TestClientEnvFingerprintIncludesStrategyItems(t *testing.T) {
 
 	if env["endpoint.device_id"] != session.deviceID {
 		t.Fatalf("device_id = %v, want %s", env["endpoint.device_id"], session.deviceID)
+	}
+	if env["endpoint.atrust_client.version"] != clientVersion {
+		t.Fatalf("atrust_client.version = %v, want %s", env["endpoint.atrust_client.version"], clientVersion)
+	}
+	for _, private := range []string{
+		"endpoint.os.hostname",
+		"endpoint.client_ips",
+		"endpoint.os.version",
+		"endpoint.device_model",
+		"endpoint.os.arch",
+	} {
+		if _, ok := env[private]; ok {
+			t.Fatalf("fingerprint must not contain private key %q", private)
+		}
 	}
 	if env["endpoint.sandboxType"] != "None" {
 		t.Fatalf("sandboxType = %v, want None", env["endpoint.sandboxType"])
@@ -147,8 +160,8 @@ func TestReportClientEnvPayloadAndSignature(t *testing.T) {
 	if got := payload.Env["endpoint.function.check_application.bindId_7"]; got != false {
 		t.Fatalf("strategy key = %v, want false", got)
 	}
-	if _, ok := payload.Env["endpoint.os.hostname"]; !ok {
-		t.Fatal("payload missing endpoint.os.hostname")
+	if _, ok := payload.Env["endpoint.device_id"]; !ok {
+		t.Fatal("payload missing endpoint.device_id")
 	}
 
 	mac := hmac.New(sha256.New, session.signKey)
@@ -207,8 +220,8 @@ func TestLoginReportsClientEnvBeforeAuthCheck(t *testing.T) {
 			if payload.Timing != "pre-login" {
 				t.Errorf("reportEnv timing = %q, want pre-login", payload.Timing)
 			}
-			if _, ok := payload.Env["endpoint.os.hostname"]; !ok {
-				t.Error("reportEnv env missing endpoint.os.hostname (browser layout?)")
+			if _, ok := payload.Env["endpoint.device_id"]; !ok {
+				t.Error("reportEnv env missing endpoint.device_id (browser layout?)")
 			}
 			if _, ok := payload.Env["endpoint.device.type"]; !ok {
 				t.Error("reportEnv env missing endpoint.device.type (browser layout?)")
@@ -285,7 +298,7 @@ func TestLoginFallsBackToBrowserEnvReport(t *testing.T) {
 				return
 			}
 			if env, ok := payload["env"].(map[string]any); ok {
-				if _, flat := env["endpoint.os.hostname"]; flat {
+				if _, flat := env["endpoint.device_id"]; flat {
 					// Gateway that only knows the browser layout rejects the
 					// desktop-client layout; the login must fall back.
 					mu.Lock()
