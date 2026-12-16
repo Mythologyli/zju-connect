@@ -386,6 +386,11 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		log.Println("Skipping login")
 
 		c.ConnectionID = buildConnectionID(c.DeviceID)
+		// Prefer the persisted anti-MITM derived sign key so tunnel auth
+		// signatures verify on gateways with verifyInterfaceSig enabled.
+		if clientAuthData.SignKey != "" {
+			c.SignKey = clientAuthData.SignKey
+		}
 		if c.SignKey == "" {
 			c.SignKey = randHex(64)
 		}
@@ -429,6 +434,10 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	snapshot, err := sess.Snapshot()
 	if err != nil {
 		return nil, err
+	}
+	if snapshot.SignKey != "" {
+		c.SignKey = snapshot.SignKey
+		clientAuthData.SignKey = snapshot.SignKey
 	}
 	c.setSessionSID(snapshot.SID, nil)
 	clientAuthData.DeviceID = c.DeviceID

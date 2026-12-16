@@ -143,6 +143,11 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 	s.pubKeyExp = re.Data.PubKeyExp
 	s.antiReplayRand = re.Data.AntiReplayRand
 	s.signKey = sangforSignatureKey(re.Data.AntiMITM)
+	// The anti-MITM block carries the session ticket required by the
+	// pre-login endpoint strategy and client env report.
+	if re.Data.AntiMITM.Ticket != "" {
+		s.envTicket = re.Data.AntiMITM.Ticket
+	}
 
 	isLogin := 0
 	if re.Data.IsLogin != nil {
@@ -242,6 +247,9 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 }
 
 func (s *Session) reportEnv() error {
+	// Browser-style env report, superseded by reportClientEnv (env_report.go).
+	// Retained for gateways that only know the nested browser layout: the
+	// desktop-client layout is tried first and this is the fallback.
 	log.Println("Perform POST /controller/v1/public/reportEnv")
 
 	u := s.baseURL + "/controller/v1/public/reportEnv"
