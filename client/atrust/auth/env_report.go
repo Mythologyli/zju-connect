@@ -196,37 +196,43 @@ func (s *Session) reportEnvAfterAuth(strategy *endpointStrategyData) error {
 }
 
 // clientEnvFingerprint builds the flat env map reported to gateways. The
-// layout and field set mirror the desktop client: gateways consume these
-// values in the authCheck ACL stage, not only for dashboard display - a
-// gateway with endpoint-compliance ACLs rejects logins with missing
-// variables (code 73700002: "acl check not passed: EndpointVarsNotFound"),
-// which is what happens when the report is trimmed down.
+// minimal set covers what login itself needs: the device identity the
+// browser-layout report already exposes plus static constants. Detailed
+// device information (hostname, LAN addresses, OS version/arch, hardware
+// model) is privacy-sensitive and is only included when the user opts in
+// via ReportDeviceInfo. Gateways with endpoint-compliance ACLs consume
+// those variables in the authCheck stage and reject logins when they are
+// missing (code 73700002: "acl check not passed: EndpointVarsNotFound"),
+// so users of such gateways have to enable the option.
 func (s *Session) clientEnvFingerprint(strategy *endpointStrategyData) map[string]any {
 	env := map[string]any{
-		"endpoint.os.hostname":                   clientHostname(),
-		"endpoint.device_model":                  "PC",
-		"endpoint.device_id":                     s.deviceID,
-		"endpoint.atrust_client.version":         clientVersion,
-		"endpoint.mac_addresses":                 s.macAddresses,
-		"endpoint.client_ips":                    clientIPs(),
-		"endpoint.domain_name":                   "",
-		"endpoint.os.family":                     clientOSFamily(),
-		"endpoint.os.version":                    clientOSVersion(),
-		"endpoint.os.arch":                       runtime.GOARCH,
-		"endpoint.security.is_firewall_enabled":  false,
-		"endpoint.device.type":                   "PC",
-		"endpoint.security.is_antivirus_enabled": false,
-		"endpoint.security.is_domain":            false,
-		"endpoint.antivirus.is_latest":           false,
-		"endpoint.sandboxType":                   "None",
-		"endpoint.edr_agentid":                   "",
-		"endpoint.os.sub_os":                     clientOSFamily(),
-		"endpoint.device_brand":                  "",
-		"endpoint.uem_client.version":            clientVersion,
-		"endpoint.uem_client.secure_events":      []any{},
-		"endpoint.uem_client.application.skip_check_sandbox_web_resource":          false,
-		"endpoint.uem_client.application.skip_check_platform_sandbox_web_resource": false,
-		"endpoint.uem_client.application.skip_check_virtualnet_web_resource":       false,
+		"endpoint.device_id":             s.deviceID,
+		"endpoint.mac_addresses":         s.macAddresses,
+		"endpoint.atrust_client.version": clientVersion,
+		"endpoint.device.type":           "PC",
+		"endpoint.sandboxType":           "None",
+	}
+
+	if s.reportDeviceInfo {
+		env["endpoint.os.hostname"] = clientHostname()
+		env["endpoint.device_model"] = "PC"
+		env["endpoint.client_ips"] = clientIPs()
+		env["endpoint.domain_name"] = ""
+		env["endpoint.os.family"] = clientOSFamily()
+		env["endpoint.os.version"] = clientOSVersion()
+		env["endpoint.os.arch"] = runtime.GOARCH
+		env["endpoint.security.is_firewall_enabled"] = false
+		env["endpoint.security.is_antivirus_enabled"] = false
+		env["endpoint.security.is_domain"] = false
+		env["endpoint.antivirus.is_latest"] = false
+		env["endpoint.edr_agentid"] = ""
+		env["endpoint.os.sub_os"] = clientOSFamily()
+		env["endpoint.device_brand"] = ""
+		env["endpoint.uem_client.version"] = clientVersion
+		env["endpoint.uem_client.secure_events"] = []any{}
+		env["endpoint.uem_client.application.skip_check_sandbox_web_resource"] = false
+		env["endpoint.uem_client.application.skip_check_platform_sandbox_web_resource"] = false
+		env["endpoint.uem_client.application.skip_check_virtualnet_web_resource"] = false
 	}
 
 	if strategy != nil {

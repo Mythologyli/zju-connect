@@ -133,6 +133,7 @@ func newFlagSet(defaults configs.Config) *pflag.FlagSet {
 	flags.String("sid", defaults.SID, "aTrust SID")
 	flags.String("device-id", defaults.DeviceID, "aTrust Device ID")
 	flags.String("sign-key", defaults.SignKey, "aTrust Sign Key")
+	flags.Bool("report-device-info", defaults.ReportDeviceInfo, "Report detailed device information (hostname, LAN addresses, OS details) to the aTrust gateway during login. Some gateways with endpoint compliance checks require this, but it is disabled by default for privacy")
 	flags.String("resource-file", defaults.ResourceFile, "aTrust Resource File")
 	flags.Int("update-best-nodes-interval", defaults.UpdateBestNodesInterval, "Interval to update best nodes in seconds")
 	flags.Int("session-refresh-interval", defaults.SessionRefreshInterval, "aTrust session refresh interval in seconds (0 disables)")

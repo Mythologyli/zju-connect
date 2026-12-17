@@ -210,6 +210,8 @@ The old `disable_zju_dns` and `zju_dns_server` names, including their command-li
 + `sid`: aTrust SID, for debugging purposes, generally no need to add this argument.
 + `device-id`: aTrust device ID, for debugging purposes, generally no need to add this argument.
 + `sign-key`: aTrust signature key, for debugging purposes, generally no need to add this argument.
+
++ `report-device-info`: Report detailed device information (hostname, LAN addresses, OS details) to the aTrust gateway during login. Disabled by default for privacy; gateways with endpoint compliance checks require it to pass login (authCheck fails with code 73700002 EndpointVarsNotFound otherwise).
 + `resource-file`: aTrust resource file, for debugging purposes, generally no need to add this argument.
 
 ### Schedule

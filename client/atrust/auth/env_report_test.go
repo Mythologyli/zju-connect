@@ -33,16 +33,27 @@ func TestClientEnvFingerprintIncludesStrategyItems(t *testing.T) {
 	env := session.clientEnvFingerprint(strategy)
 
 	for _, key := range []string{
-		"endpoint.os.hostname",
 		"endpoint.device_id",
 		"endpoint.mac_addresses",
-		"endpoint.os.family",
 		"endpoint.atrust_client.version",
 		"endpoint.device.type",
 		"endpoint.sandboxType",
 	} {
 		if _, ok := env[key]; !ok {
 			t.Fatalf("fingerprint missing standard key %q", key)
+		}
+	}
+
+	// Detailed device information must stay opt-in.
+	for _, private := range []string{
+		"endpoint.os.hostname",
+		"endpoint.client_ips",
+		"endpoint.os.version",
+		"endpoint.os.arch",
+		"endpoint.device_model",
+	} {
+		if _, ok := env[private]; ok {
+			t.Fatalf("fingerprint must not contain private key %q without opt-in", private)
 		}
 	}
 
@@ -72,6 +83,28 @@ func TestClientEnvFingerprintWithoutStrategy(t *testing.T) {
 	env := session.clientEnvFingerprint(nil)
 	if len(env) == 0 {
 		t.Fatal("fingerprint without strategy should still contain standard keys")
+	}
+}
+
+func TestClientEnvFingerprintOptInReportsDeviceInfo(t *testing.T) {
+	session := NewSession("vpn.example.com", nil)
+	session.deviceID = "0123456789abcdef0123456789abcdef"
+	session.reportDeviceInfo = true
+
+	env := session.clientEnvFingerprint(nil)
+
+	for _, key := range []string{
+		"endpoint.os.hostname",
+		"endpoint.client_ips",
+		"endpoint.os.family",
+		"endpoint.os.version",
+		"endpoint.os.arch",
+		"endpoint.device_model",
+		"endpoint.security.is_firewall_enabled",
+	} {
+		if _, ok := env[key]; !ok {
+			t.Fatalf("opt-in fingerprint missing key %q", key)
+		}
 	}
 }
 
@@ -151,8 +184,8 @@ func TestReportClientEnvPayloadAndSignature(t *testing.T) {
 	if got := payload.Env["endpoint.function.check_application.bindId_7"]; got != false {
 		t.Fatalf("strategy key = %v, want false", got)
 	}
-	if _, ok := payload.Env["endpoint.os.hostname"]; !ok {
-		t.Fatal("payload missing endpoint.os.hostname")
+	if _, ok := payload.Env["endpoint.device_id"]; !ok {
+		t.Fatal("payload missing endpoint.device_id")
 	}
 
 	mac := hmac.New(sha256.New, session.signKey)
@@ -211,8 +244,8 @@ func TestLoginReportsClientEnvBeforeAuthCheck(t *testing.T) {
 			if payload.Timing != "pre-login" {
 				t.Errorf("reportEnv timing = %q, want pre-login", payload.Timing)
 			}
-			if _, ok := payload.Env["endpoint.os.hostname"]; !ok {
-				t.Error("reportEnv env missing endpoint.os.hostname (browser layout?)")
+			if _, ok := payload.Env["endpoint.device_id"]; !ok {
+				t.Error("reportEnv env missing endpoint.device_id (browser layout?)")
 			}
 			if _, ok := payload.Env["endpoint.device.type"]; !ok {
 				t.Error("reportEnv env missing endpoint.device.type (browser layout?)")
@@ -289,7 +322,7 @@ func TestLoginFallsBackToBrowserEnvReport(t *testing.T) {
 				return
 			}
 			if env, ok := payload["env"].(map[string]any); ok {
-				if _, flat := env["endpoint.os.hostname"]; flat {
+				if _, flat := env["endpoint.device_id"]; flat {
 					// Gateway that only knows the browser layout rejects the
 					// desktop-client layout; the login must fall back.
 					mu.Lock()
@@ -341,5 +374,29 @@ func TestLoginFallsBackToBrowserEnvReport(t *testing.T) {
 	}
 	if browserAttempts == 0 {
 		t.Fatal("login never fell back to the browser env report")
+	}
+}
+
+func TestAuthCheckHintWithoutOptIn(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":73700002,"message":"acl check not passed('L000001'): EndpointVarsNotFound","data":{}}`)
+	}))
+	defer server.Close()
+
+	session := newTLSTestSession(server)
+	session.csrfToken = "csrf"
+
+	_, err := session.authCheck()
+	if err == nil {
+		t.Fatal("authCheck should fail")
+	}
+	if !strings.Contains(err.Error(), "report-device-info") {
+		t.Fatalf("error should hint at the opt-in option, got: %v", err)
+	}
+
+	session.reportDeviceInfo = true
+	_, err = session.authCheck()
+	if err == nil || strings.Contains(err.Error(), "hint") {
+		t.Fatalf("opt-in error should not carry the hint, got: %v", err)
 	}
 }

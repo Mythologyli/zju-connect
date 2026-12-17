@@ -43,6 +43,7 @@ type SetupOptions struct {
 	ServerPort               int
 	LoginMethod              auth.LoginMethod
 	TOTPSecret               string
+	ReportDeviceInfo         bool
 	ClientData               []byte
 	ResourceData             []byte
 	BestNodesRefreshInterval time.Duration
@@ -416,6 +417,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 			MACAddresses:     c.MACAddresses,
 			Cookies:          clientAuthData.Cookies,
 			TOTPSecret:       options.TOTPSecret,
+			ReportDeviceInfo: options.ReportDeviceInfo,
 			ChallengeHandler: options.ChallengeHandler,
 		})
 		if err != nil {

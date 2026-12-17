@@ -107,15 +107,16 @@ type Session struct {
 	baseHost string
 	baseURL  string
 
-	rid            string
-	env            string
-	csrfToken      string
-	pubKey         string
-	pubKeyExp      string
-	antiReplayRand string
-	ticket         string
-	envTicket      string
-	nextService    string
+	rid              string
+	env              string
+	csrfToken        string
+	pubKey           string
+	pubKeyExp        string
+	antiReplayRand   string
+	ticket           string
+	envTicket        string
+	nextService      string
+	reportDeviceInfo bool
 
 	response         map[string]json.RawMessage
 	challengeHandler authchallenge.Handler
@@ -189,6 +190,11 @@ type LoginOptions struct {
 	Cookies          []Cookie
 	TOTPSecret       string
 	ChallengeHandler authchallenge.Handler
+	// ReportDeviceInfo opts in to reporting detailed device information
+	// (hostname, LAN addresses, OS details) in the endpoint env report.
+	// Disabled by default for privacy; some gateways with endpoint
+	// compliance ACLs require it to pass authCheck.
+	ReportDeviceInfo bool
 }
 
 type LoginResult struct {
@@ -363,6 +369,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	s.macAddresses = opts.MACAddresses
 	s.totpSecret = opts.TOTPSecret
 	s.challengeHandler = opts.ChallengeHandler
+	s.reportDeviceInfo = opts.ReportDeviceInfo
 	if s.challengeHandler == nil {
 		s.challengeHandler = authchallenge.NewCLIHandler(authchallenge.CLIOptions{})
 	}
