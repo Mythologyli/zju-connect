@@ -70,4 +70,9 @@ session_refresh_interval = 1800 # aTrust authConfig refresh interval in seconds;
 sid = ""
 device_id = ""
 sign_key = ""
+# Report detailed device information (hostname, LAN addresses, OS details) to the
+# aTrust gateway during login. Disabled by default for privacy; gateways with
+# endpoint compliance checks reject logins without it (authCheck code 73700002)
+# and require it to be enabled.
+report_device_info = false
 resource_file = ""

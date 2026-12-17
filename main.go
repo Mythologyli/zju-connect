@@ -191,6 +191,7 @@ func main() {
 			ServerPort:               conf.ServerPort,
 			LoginMethod:              loginMethod,
 			TOTPSecret:               conf.TOTPSecret,
+			ReportDeviceInfo:         conf.ReportDeviceInfo,
 			ClientData:               clientData,
 			ResourceData:             resourceData,
 			BestNodesRefreshInterval: time.Duration(conf.UpdateBestNodesInterval) * time.Second,

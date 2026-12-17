@@ -228,6 +228,8 @@
 
 + `sign-key`: aTrust 签名密钥，调试用途，一般不需要加此参数
 
++ `report-device-info`: 登录时向 aTrust 服务器上报详细设备信息（主机名、内网地址、操作系统信息）。出于隐私考虑默认关闭；部分开启了终端合规检查的服务器要求开启此参数才能通过登录（表现为 authCheck 报错 73700002 EndpointVarsNotFound）
+
 + `resource-file`: aTrust 资源文件，调试用途，一般不需要加此参数
 
 ### 计划表

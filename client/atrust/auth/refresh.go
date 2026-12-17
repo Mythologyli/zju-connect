@@ -31,7 +31,7 @@ func (s *Session) Snapshot() (LoginResult, error) {
 	if sid == "" {
 		return LoginResult{}, ErrSessionInvalid
 	}
-	return LoginResult{SID: sid, Cookies: cookies}, nil
+	return LoginResult{SID: sid, Cookies: cookies, SignKey: s.sessionSignKey()}, nil
 }
 
 // Refresh maintains an existing session; it never starts an interactive login.
