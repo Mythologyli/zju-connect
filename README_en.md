@@ -29,7 +29,7 @@
 ##### Using EasyConnect Protocol
 
 + If you are a ZJU user:
-  1. Download the latest version for your platform from the [Release](https://github.com/mythologyli/zju-connect/releases) page.
+  1. Download the latest version for your platform from the [Release](https://github.com/mythologyli/zju-connect/releases) page. ZJU Mirror also provides a [mirror](https://mirrors.zju.edu.cn/github-release/Mythologyli/) for users on campus.
 
   2. Taking macOS as an example, extract the executable file `zju-connect`
 
