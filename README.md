@@ -30,7 +30,7 @@
 
 + 如果你是来自 ZJU 的用户：
 
-  1. 在 [Release](https://github.com/mythologyli/zju-connect/releases) 页面下载对应平台的最新版本。
+  1. 在 [Release](https://github.com/mythologyli/zju-connect/releases) 页面下载对应平台的最新版本。ZJU Mirror 也提供了[镜像](https://mirrors.zju.edu.cn/github-release/Mythologyli/)方便校内用户下载。
 
   2. 以 macOS 为例，解压出可执行文件 `zju-connect`。
 
