@@ -27,6 +27,13 @@ type bufferedProxyConn struct {
 	reader *bufio.Reader
 }
 
+func (c *bufferedProxyConn) CloseWrite() error {
+	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
 func (c *bufferedProxyConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
 }

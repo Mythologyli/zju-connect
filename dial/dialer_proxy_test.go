@@ -221,3 +221,37 @@ func TestUpstreamSOCKSCancelClosesPendingHandshake(t *testing.T) {
 		t.Fatalf("peer still open: %v", err)
 	}
 }
+
+func TestBufferedProxyHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	peer, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peer.SetDeadline(time.Now().Add(3 * time.Second))
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	proxy := &bufferedProxyConn{Conn: conn, reader: bufio.NewReader(conn)}
+	if err := proxy.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("FIN: %v", err)
+	}
+	if _, err := peer.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	var b [2]byte
+	if _, err := io.ReadFull(proxy, b[:]); err != nil || string(b[:]) != "ok" {
+		t.Fatal("lost reply", err)
+	}
+}
