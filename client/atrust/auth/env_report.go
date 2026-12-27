@@ -97,8 +97,6 @@ type clientEnvReport struct {
 //	 "endpoint.function.<check>.<bindId>":false, ...}, "failure":[],
 //	 "ticket":..., "timing":"pre-login"}
 func (s *Session) reportClientEnv(timing, ticket string, strategy *endpointStrategyData) error {
-	log.Println("Perform POST /controller/v1/public/reportEnv")
-
 	if ticket == "" {
 		return fmt.Errorf("client env report requires a ticket")
 	}
@@ -111,10 +109,18 @@ func (s *Session) reportClientEnv(timing, ticket string, strategy *endpointStrat
 		Ticket:   ticket,
 		Timing:   timing,
 	}
+	return s.postClientEnvReport(report)
+}
+
+// postClientEnvReport submits a prepared endpoint report to the gateway.
+func (s *Session) postClientEnvReport(report clientEnvReport) error {
+	log.Println("Perform POST /controller/v1/public/reportEnv")
+
 	body, err := json.Marshal(report)
 	if err != nil {
 		return err
 	}
+	log.DebugPrintf("Sending client env report: %s", string(body))
 
 	pathAndQuery := "/controller/v1/public/reportEnv?" + WithSharedParams(nil).Encode()
 	req, err := http.NewRequest(http.MethodPost, s.baseURL+pathAndQuery, bytes.NewReader(body))
