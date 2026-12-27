@@ -417,11 +417,11 @@ func (s *Session) authCheck() (authStep, error) {
 	log.DebugPrintf("Parsed auth check: %+v", ac)
 
 	if ac.Code != 0 {
-		if ac.Code == 73700002 && !s.reportDeviceInfo {
+		if ac.Code == 73700002 && !s.reportACLFields {
 			// Endpoint-compliance ACLs consume the detailed device
 			// variables that are only reported on opt-in.
 			return authStep{}, fmt.Errorf(
-				"authCheck failed with code %d: %s (hint: this gateway enforces endpoint compliance checks; retry with the report-device-info option enabled)",
+				"authCheck failed with code %d: %s (hint: this gateway enforces endpoint compliance checks; retry with the report-acl-fields option enabled)",
 				ac.Code, ac.Message,
 			)
 		}

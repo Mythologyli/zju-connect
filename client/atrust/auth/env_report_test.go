@@ -86,24 +86,36 @@ func TestClientEnvFingerprintWithoutStrategy(t *testing.T) {
 	}
 }
 
-func TestClientEnvFingerprintOptInReportsDeviceInfo(t *testing.T) {
+func TestClientEnvFingerprintOptInReportsACLFields(t *testing.T) {
 	session := NewSession("vpn.example.com", nil)
 	session.deviceID = "0123456789abcdef0123456789abcdef"
-	session.reportDeviceInfo = true
+	session.reportACLFields = true
 
 	env := session.clientEnvFingerprint(nil)
 
 	for _, key := range []string{
-		"endpoint.os.hostname",
 		"endpoint.client_ips",
 		"endpoint.os.family",
 		"endpoint.os.version",
 		"endpoint.os.arch",
-		"endpoint.device_model",
-		"endpoint.security.is_firewall_enabled",
+		"endpoint.os.sub_os",
 	} {
 		if _, ok := env[key]; !ok {
-			t.Fatalf("opt-in fingerprint missing key %q", key)
+			t.Fatalf("opt-in fingerprint missing ACL key %q", key)
+		}
+	}
+
+	// Dashboard-only fields must stay out even with the option enabled.
+	for _, key := range []string{
+		"endpoint.os.hostname",
+		"endpoint.device_model",
+		"endpoint.device_brand",
+		"endpoint.security.is_firewall_enabled",
+		"endpoint.uem_client.version",
+		"endpoint.edr_agentid",
+	} {
+		if _, ok := env[key]; ok {
+			t.Fatalf("dashboard-only key %q must never be reported", key)
 		}
 	}
 }
@@ -390,11 +402,11 @@ func TestAuthCheckHintWithoutOptIn(t *testing.T) {
 	if err == nil {
 		t.Fatal("authCheck should fail")
 	}
-	if !strings.Contains(err.Error(), "report-device-info") {
+	if !strings.Contains(err.Error(), "report-acl-fields") {
 		t.Fatalf("error should hint at the opt-in option, got: %v", err)
 	}
 
-	session.reportDeviceInfo = true
+	session.reportACLFields = true
 	_, err = session.authCheck()
 	if err == nil || strings.Contains(err.Error(), "hint") {
 		t.Fatalf("opt-in error should not carry the hint, got: %v", err)

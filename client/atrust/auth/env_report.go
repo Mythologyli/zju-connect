@@ -203,13 +203,14 @@ func (s *Session) reportEnvAfterAuth(strategy *endpointStrategyData) error {
 
 // clientEnvFingerprint builds the flat env map reported to gateways. The
 // minimal set covers what login itself needs: the device identity the
-// browser-layout report already exposes plus static constants. Detailed
-// device information (hostname, LAN addresses, OS version/arch, hardware
-// model) is privacy-sensitive and is only included when the user opts in
-// via ReportDeviceInfo. Gateways with endpoint-compliance ACLs consume
-// those variables in the authCheck stage and reject logins when they are
-// missing (code 73700002: "acl check not passed: EndpointVarsNotFound"),
-// so users of such gateways have to enable the option.
+// browser-layout report already exposes plus static constants. The only
+// variables measured to be ACL-enforced (endpoint-compliance gateways
+// reject logins with code 73700002 "acl check not passed:
+// EndpointVarsNotFound" when they are missing) are the LAN addresses and
+// OS metadata; those are gated behind reportACLFields because they reveal
+// the local network. Every other field the official desktop client
+// sends (hostname, hardware model, security software state, UEM state)
+// is dashboard-only and is deliberately not reported.
 func (s *Session) clientEnvFingerprint(strategy *endpointStrategyData) map[string]any {
 	env := map[string]any{
 		"endpoint.device_id":             s.deviceID,
@@ -219,26 +220,12 @@ func (s *Session) clientEnvFingerprint(strategy *endpointStrategyData) map[strin
 		"endpoint.sandboxType":           "None",
 	}
 
-	if s.reportDeviceInfo {
-		env["endpoint.os.hostname"] = clientHostname()
-		env["endpoint.device_model"] = "PC"
+	if s.reportACLFields {
 		env["endpoint.client_ips"] = clientIPs()
-		env["endpoint.domain_name"] = ""
 		env["endpoint.os.family"] = clientOSFamily()
 		env["endpoint.os.version"] = clientOSVersion()
 		env["endpoint.os.arch"] = runtime.GOARCH
-		env["endpoint.security.is_firewall_enabled"] = false
-		env["endpoint.security.is_antivirus_enabled"] = false
-		env["endpoint.security.is_domain"] = false
-		env["endpoint.antivirus.is_latest"] = false
-		env["endpoint.edr_agentid"] = ""
 		env["endpoint.os.sub_os"] = clientOSFamily()
-		env["endpoint.device_brand"] = ""
-		env["endpoint.uem_client.version"] = clientVersion
-		env["endpoint.uem_client.secure_events"] = []any{}
-		env["endpoint.uem_client.application.skip_check_sandbox_web_resource"] = false
-		env["endpoint.uem_client.application.skip_check_platform_sandbox_web_resource"] = false
-		env["endpoint.uem_client.application.skip_check_virtualnet_web_resource"] = false
 	}
 
 	if strategy != nil {
@@ -254,14 +241,6 @@ func (s *Session) clientEnvFingerprint(strategy *endpointStrategyData) map[strin
 	}
 
 	return env
-}
-
-func clientHostname() string {
-	hostname, err := os.Hostname()
-	if err != nil || hostname == "" {
-		return "localhost"
-	}
-	return hostname
 }
 
 func clientIPs() []string {
