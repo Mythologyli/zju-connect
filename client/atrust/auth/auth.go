@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,9 +21,10 @@ import (
 )
 
 const (
-	UserAgent    = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) aTrustTray/2.4.10.50 Chrome/83.0.4103.94 Electron/9.0.2 Safari/537.36 aTrustTray-Linux-Plat-Ubuntu-x64 SPCClientType"
-	maxAttempts  = 5
-	maxAuthSteps = 8
+	clientVersion = "2.4.10.50"
+	UserAgent     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) aTrustTray/" + clientVersion + " Chrome/83.0.4103.94 Electron/9.0.2 Safari/537.36 aTrustTray-Linux-Plat-Ubuntu-x64 SPCClientType"
+	maxAttempts   = 5
+	maxAuthSteps  = 8
 )
 
 var sharedParams = url.Values{
@@ -58,6 +60,7 @@ type ClientAuthData struct {
 	Cookies           []Cookie        `json:"cookies"`
 	DeviceID          string          `json:"device_id"`
 	MACAddresses      []string        `json:"mac_addresses,omitempty"`
+	SignKey           string          `json:"sign_key,omitempty"`
 	ServerVersionInfo json.RawMessage `json:"server_version_info,omitempty"`
 }
 
@@ -104,14 +107,16 @@ type Session struct {
 	baseHost string
 	baseURL  string
 
-	rid            string
-	env            string
-	csrfToken      string
-	pubKey         string
-	pubKeyExp      string
-	antiReplayRand string
-	ticket         string
-	nextService    string
+	rid             string
+	env             string
+	csrfToken       string
+	pubKey          string
+	pubKeyExp       string
+	antiReplayRand  string
+	ticket          string
+	envTicket       string
+	nextService     string
+	reportACLFields bool
 
 	response         map[string]json.RawMessage
 	challengeHandler authchallenge.Handler
@@ -185,12 +190,19 @@ type LoginOptions struct {
 	Cookies          []Cookie
 	TOTPSecret       string
 	ChallengeHandler authchallenge.Handler
+	// ReportACLFields opts in to reporting the LAN addresses and OS
+	// metadata consumed by endpoint-compliance ACLs during authCheck.
+	// Disabled by default because they reveal the local network;
+	// gateways with endpoint-compliance ACLs require them (authCheck
+	// then fails with code 73700002 EndpointVarsNotFound).
+	ReportACLFields bool
 }
 
 type LoginResult struct {
 	Username string
 	SID      string
 	Cookies  []Cookie
+	SignKey  string
 }
 
 type LoginMethod interface {
@@ -358,6 +370,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	s.macAddresses = opts.MACAddresses
 	s.totpSecret = opts.TOTPSecret
 	s.challengeHandler = opts.ChallengeHandler
+	s.reportACLFields = opts.ReportACLFields
 	if s.challengeHandler == nil {
 		s.challengeHandler = authchallenge.NewCLIHandler(authchallenge.CLIOptions{})
 	}
@@ -378,6 +391,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 			Username: username,
 			SID:      sid,
 			Cookies:  cookies,
+			SignKey:  s.sessionSignKey(),
 		}, nil
 	}
 
@@ -397,12 +411,26 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	}
 
 	log.Printf("Starting login with auth type: %s, login domain: %s", method.AuthType(), method.LoginDomain())
+
+	// Pre-login endpoint report, mirroring the official desktop client: fetch
+	// the strategy with the authConfig ticket, then submit the client env.
+	// Best effort only - the post-password report below is the required one.
+	strategy := s.reportClientEnvironmentPreLogin()
+	if strategy != nil {
+		// The desktop client refreshes authConfig after the pre-login env
+		// report and before submitting credentials, so the password
+		// challenge uses the freshly issued antiReplayRand and csrf token.
+		if _, _, err := s.authConfig(false, true); err != nil {
+			log.Printf("Warning: refresh auth config before login failed: %v", err)
+		}
+	}
+
 	err = method.login(s, *foundAuthInfo)
 	if err != nil {
 		return LoginResult{}, err
 	}
 
-	err = s.reportEnv()
+	err = s.reportEnvAfterAuth(strategy)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -426,7 +454,15 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		Username: username,
 		SID:      sid,
 		Cookies:  cookies,
+		SignKey:  s.sessionSignKey(),
 	}, nil
+}
+
+func (s *Session) sessionSignKey() string {
+	if len(s.signKey) == 0 {
+		return ""
+	}
+	return strings.ToUpper(hex.EncodeToString(s.signKey))
 }
 
 func sessionCookies(s *Session) (string, []Cookie) {

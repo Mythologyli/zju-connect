@@ -228,6 +228,8 @@
 
 + `sign-key`: aTrust 签名密钥，调试用途，一般不需要加此参数
 
++ `report-acl-fields`: 登录时向 aTrust 服务器上报内网地址与操作系统信息。出于隐私考虑默认关闭；开启了终端合规 ACL 的服务器要求这些字段才能通过登录（表现为 authCheck 报错 73700002 EndpointVarsNotFound）
+
 + `resource-file`: aTrust 资源文件，调试用途，一般不需要加此参数
 
 ### 计划表

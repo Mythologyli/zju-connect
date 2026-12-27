@@ -70,4 +70,9 @@ session_refresh_interval = 1800 # aTrust authConfig refresh interval in seconds;
 sid = ""
 device_id = ""
 sign_key = ""
+# Report LAN addresses and OS metadata to the aTrust gateway during login.
+# Disabled by default because they reveal the local network; gateways with
+# endpoint-compliance ACLs require these fields (authCheck fails with code
+# 73700002 EndpointVarsNotFound otherwise).
+report_acl_fields = false
 resource_file = ""

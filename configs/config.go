@@ -58,6 +58,7 @@ type Config struct {
 	DeviceID                string   `koanf:"device_id"`
 	MACAddresses            []string `koanf:"mac_addresses"`
 	SignKey                 string   `koanf:"sign_key"`
+	ReportACLFields         bool     `koanf:"report_acl_fields"`
 	ResourceFile            string   `koanf:"resource_file"`
 	UpdateBestNodesInterval int      `koanf:"update_best_nodes_interval"`
 	SessionRefreshInterval  int      `koanf:"session_refresh_interval"`

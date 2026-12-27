@@ -191,6 +191,7 @@ func main() {
 			ServerPort:               conf.ServerPort,
 			LoginMethod:              loginMethod,
 			TOTPSecret:               conf.TOTPSecret,
+			ReportACLFields:          conf.ReportACLFields,
 			ClientData:               clientData,
 			ResourceData:             resourceData,
 			BestNodesRefreshInterval: time.Duration(conf.UpdateBestNodesInterval) * time.Second,
