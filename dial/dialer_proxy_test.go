@@ -3,6 +3,7 @@ package dial
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -150,4 +151,73 @@ func serveHTTPProxyResponse(t *testing.T, listener net.Listener, response string
 		}
 	}
 	_, _ = conn.Write([]byte(response))
+}
+
+func TestUpstreamSOCKSIPv6Literal(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	request := make(chan []byte, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 3)
+		if _, err = io.ReadFull(c, buf); err != nil {
+			return
+		}
+		c.Write([]byte{5, 0})
+		buf = make([]byte, 22)
+		if _, err = io.ReadFull(c, buf); err != nil {
+			return
+		}
+		request <- buf
+		c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	d := &Dialer{dialDirectSocksProxy: l.Addr().String()}
+	conn, err := d.dialDirectWithSocksProxy(ctx, "tcp", "[2001:db8::42]:443", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	buf := <-request
+	if buf[3] != 4 || !net.IP(buf[4:20]).Equal(net.ParseIP("2001:db8::42")) || buf[20] != 1 || buf[21] != 187 {
+		t.Fatalf("CONNECT address: %x", buf)
+	}
+}
+
+func TestUpstreamSOCKSCancelClosesPendingHandshake(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	d := &Dialer{dialDirectSocksProxy: l.Addr().String()}
+	go func() { _, err := d.dialDirectWithSocksProxy(ctx, "tcp", "test.example:443", false); done <- err }()
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Second))
+	b := make([]byte, 3)
+	if _, err := io.ReadFull(c, b); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("handshake error %v", err)
+	}
+	if _, err := c.Read(b); err != io.EOF {
+		t.Fatalf("peer still open: %v", err)
+	}
 }
