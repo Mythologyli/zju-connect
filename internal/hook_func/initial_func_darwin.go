@@ -1,16 +1,17 @@
 package hook_func
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/mythologyli/zju-connect/configs"
-	"github.com/mythologyli/zju-connect/log"
 )
 
 // get all services and skip element contains "*"
@@ -32,35 +33,52 @@ func ListNetworkServices() ([]string, error) {
 	return services, nil
 }
 
+// A VIP migration must not overwrite the restored DNS after shutdown begins.
+var dnsSettingsMu sync.Mutex
+
+func setNetworkDNS(parent context.Context, service string, servers ...string) error {
+	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
+	defer cancel()
+	args := append([]string{"-setdnsservers", service}, servers...)
+	return exec.CommandContext(ctx, "networksetup", args...).Run()
+}
+
 func SetDNSServer(service, dns string) error {
-	cmd := exec.Command("networksetup", "-setdnsservers", service, dns)
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	return cmd.Run()
+	dnsSettingsMu.Lock()
+	defer dnsSettingsMu.Unlock()
+	if IsTerminal() {
+		return net.ErrClosed
+	}
+	return setNetworkDNS(context.Background(), service, dns)
 }
 
 func SetDNSServerWithHook(service, dns string) error {
-	// networksetup -setdnsservers "service name" DNS_IP
-	cmd := exec.Command("networksetup", "-setdnsservers", service, dns)
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
+	dnsSettingsMu.Lock()
+	defer dnsSettingsMu.Unlock()
+	if IsTerminal() {
+		return net.ErrClosed
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "networksetup", "-getdnsservers", service).Output()
+	if err != nil {
 		return err
 	}
-
-	RegisterTerminalFunc("CleanDnsServer_"+service, func(ctx context.Context) error {
-		delCommand := exec.Command("networksetup", "-setdnsservers", service, "Empty")
-		delErr := delCommand.Run()
-		if delErr != nil {
-			return delErr
-		}
-		return nil
-	})
-
+	previous, err := parseNetworkSetupDNS(string(out))
+	if err != nil {
+		return err
+	}
+	if err := setNetworkDNS(context.Background(), service, dns); err != nil {
+		return err
+	}
+	restore := func(ctx context.Context) error {
+		dnsSettingsMu.Lock()
+		defer dnsSettingsMu.Unlock()
+		return setNetworkDNS(ctx, service, previous...)
+	}
+	if !registerRestoreFunc("RestoreDNS_"+service, restore) {
+		return errors.Join(net.ErrClosed, setNetworkDNS(context.Background(), service, previous...))
+	}
 	return nil
 }
 
@@ -82,21 +100,5 @@ func init() {
 		return nil
 	})
 	//RegisterInitialFunc("check bind port", checkBindPortLegal) // TODO: figure out whether to check port or not
-	RegisterInitialFunc("set dns server", func(ctx context.Context, config configs.Config) error {
-		if !config.TUNMode || !config.DNSHijack {
-			return nil
-		}
-		services, err := ListNetworkServices()
-		if err != nil {
-			return err
-		}
-
-		for _, service := range services {
-			if err := SetDNSServer(service, "Empty"); err != nil {
-				log.Println("DNS setup failed on service:", service, "error:", err)
-			}
-		}
-		return nil
-	})
 
 }
