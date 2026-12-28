@@ -31,58 +31,22 @@ func KeepAlive(ctx context.Context, resolver *resolve.Resolver, dialer *dial.Dia
 		defer ticker.Stop()
 		runHTTPKeepAlive(ctx, client, keepAliveURL, ticker.C)
 		return
-	} else {
-		remoteUDPResolver, err := resolver.RemoteUDPResolver()
-		if err != nil {
-			log.Printf("KeepAlive: %s", err)
+	}
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		requestCtx, cancel := context.WithTimeout(ctx, keepAliveRequestTimeout)
+		_, err := resolver.LookupRemoteIPv4(requestCtx, "www.baidu.com")
+		cancel()
+		if err == nil {
+			log.Printf("KeepAlive using VPN DNS: OK")
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("KeepAlive VPN DNS error: %s", err)
 		}
-
-		remoteTCPResolver, err := resolver.RemoteTCPResolver()
-		if err != nil {
-			log.Printf("KeepAlive: %s", err)
-		}
-
-		if remoteUDPResolver == nil && remoteTCPResolver == nil {
-			log.Printf("KeepAlive: No remote resolver available")
+		select {
+		case <-ctx.Done():
 			return
-		}
-
-		ticker := time.NewTicker(60 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			useTCP := false
-			requestCtx, cancel := context.WithTimeout(ctx, keepAliveRequestTimeout)
-
-			if remoteUDPResolver != nil {
-				_, err := remoteUDPResolver.LookupIP(requestCtx, "ip4", "www.baidu.com")
-				if err != nil {
-					if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-						log.DebugPrintf("KeepAlive using UDP error: %s", err)
-					}
-					useTCP = true
-				} else {
-					log.Printf("KeepAlive using UDP: OK")
-				}
-			}
-
-			if useTCP && remoteTCPResolver != nil {
-				_, err := remoteTCPResolver.LookupIP(requestCtx, "ip4", "www.baidu.com")
-				if err != nil {
-					if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-						log.Printf("KeepAlive using TCP error: %s", err)
-					}
-				} else {
-					log.Printf("KeepAlive using TCP: OK")
-				}
-			}
-			cancel()
-
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
+		case <-ticker.C:
 		}
 	}
 }

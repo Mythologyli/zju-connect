@@ -21,6 +21,15 @@ func (r *Resolver) setDNSCache(host string, ip net.IP) {
 }
 
 func (r *Resolver) SetPermanentDNS(host string, ip net.IP) {
+	if ip.To16() == nil {
+		return
+	}
 	host = normalizeHostname(host)
+	r.policyMu.Lock()
+	defer r.policyMu.Unlock()
+	if r.permanentDNS == nil {
+		r.permanentDNS = make(map[string]net.IP)
+	}
+	r.permanentDNS[host] = ip
 	r.dnsCache.Set(host, ip, cache.NoExpiration)
 }

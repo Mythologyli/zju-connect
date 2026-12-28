@@ -229,7 +229,7 @@ func TestResolverLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	leaderResult := make(chan error, 1)
 	go func() {
-		_, err := resolver.resolveCoordinated(leaderCtx, "shared.example", lookup)
+		_, err := resolver.resolveCoordinated(leaderCtx, resolutionKey{name: "shared.example"}, lookup)
 		leaderResult <- err
 	}()
 	<-started
@@ -240,7 +240,7 @@ func TestResolverLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
 	}, 1)
 	unexpectedLookup := make(chan struct{}, 1)
 	go func() {
-		ip, err := resolver.resolveCoordinated(context.Background(), "shared.example", func(context.Context) (net.IP, error) {
+		ip, err := resolver.resolveCoordinated(context.Background(), resolutionKey{name: "shared.example"}, func(context.Context) (net.IP, error) {
 			unexpectedLookup <- struct{}{}
 			return nil, errors.New("waiter unexpectedly started a second lookup")
 		})
@@ -252,7 +252,7 @@ func TestResolverLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		resolver.resolutionMu.Lock()
-		waiters := resolver.resolutions["shared.example"].waiters
+		waiters := resolver.resolutions[resolutionKey{name: "shared.example"}].waiters
 		resolver.resolutionMu.Unlock()
 		if waiters == 2 {
 			break
@@ -292,7 +292,7 @@ func TestLookupIPWithTCPFallbackHedgesSlowUDP(t *testing.T) {
 	}
 
 	started := time.Now()
-	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "slow.example", udp, tcp, 10*time.Millisecond)
+	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "slow.example", "ip4", udp, tcp, 10*time.Millisecond)
 	if err != nil {
 		t.Fatalf("lookupIPWithTCPFallback() error = %v", err)
 	}
@@ -323,7 +323,7 @@ func TestLookupIPWithTCPFallbackKeepsFastUDP(t *testing.T) {
 		return nil, errors.New("unexpected TCP lookup")
 	}
 
-	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "fast.example", udp, tcp, time.Second)
+	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "fast.example", "ip4", udp, tcp, time.Second)
 	if err != nil || udpFailed || len(ips) != 1 || !ips[0].Equal(want) {
 		t.Fatalf("lookup result = %v, udpFailed=%v, err=%v", ips, udpFailed, err)
 	}
@@ -343,7 +343,7 @@ func TestLookupIPWithTCPFallbackMarksUDPFailure(t *testing.T) {
 		return []net.IP{want}, nil
 	}
 
-	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "failed.example", udp, tcp, time.Second)
+	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "failed.example", "ip4", udp, tcp, time.Second)
 	if err != nil || !udpFailed || len(ips) != 1 || !ips[0].Equal(want) {
 		t.Fatalf("lookup result = %v, udpFailed=%v, err=%v", ips, udpFailed, err)
 	}
@@ -355,5 +355,28 @@ func failingNetResolver() *net.Resolver {
 		Dial: func(context.Context, string, string) (net.Conn, error) {
 			return nil, errors.New("DNS unavailable")
 		},
+	}
+}
+
+func TestFullHostRulesAndLegacySuffixes(t *testing.T) {
+	index := newDomainResourceIndex(client.DomainResources{
+		"example.com":         {{AppID: "literal", MatchFullHost: true}},
+		".zone.example.com":   {{AppID: "suffix", MatchFullHost: true}},
+		"svc-?.example.com":   {{AppID: "single", MatchFullHost: true}},
+		"api.*.example.com":   {{AppID: "glob", MatchFullHost: true}},
+		"*.east*.example.net": {{AppID: "two-stars", MatchFullHost: true}},
+		"legacy.example":      {{AppID: "legacy"}},
+	})
+	for _, tc := range []struct{ host, app string }{
+		{"example.com", "literal"}, {"other.example.com", ""},
+		{"x.zone.example.com", "suffix"}, {"zone.example.com", ""},
+		{"svc-a.example.com", "single"}, {"svc-ab.example.com", ""},
+		{"api.one.two.example.com", "glob"}, {"api.example.com", ""},
+		{"www.east-1.example.net", "two-stars"}, {"v1.legacy.example", "legacy"},
+	} {
+		_, rules, ok := index.Match(tc.host)
+		if ok != (tc.app != "") || ok && rules[0].AppID != tc.app {
+			t.Errorf("Match(%q) = (%v, %t), want %q", tc.host, rules, ok, tc.app)
+		}
 	}
 }

@@ -14,6 +14,9 @@ type Stack struct {
 
 func (s *Stack) Run() {}
 
+// TCPOnly lets DNS select a usable transport before dialing either server.
+func (s *Stack) TCPOnly() bool { return true }
+
 func NewStack(client client.Client) (*Stack, error) {
 	s := &Stack{
 		client: client,
