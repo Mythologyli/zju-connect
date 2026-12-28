@@ -505,9 +505,12 @@ func (c *l3TunnelConn) authLoop() {
 func (c *l3TunnelConn) dispatchPendingAuth() bool {
 	for {
 		jobs, more := c.conntrackMgr.nextAuthBatch(defaultAuthBatchSize)
-		for _, job := range jobs {
+		for i, job := range jobs {
 			if err := c.sendAuthRequest(job.conntrack, job.meta); err != nil {
 				c.conntrackMgr.markAuth(job.conntrack.authID, "", err)
+				// The replacement transport shares this flow table. Only the
+				// untouched suffix is safe to return to the pending queue.
+				c.conntrackMgr.releaseUnsentAuth(jobs[i+1:])
 				_ = c.Close()
 				return false
 			}
@@ -611,12 +614,12 @@ func (c *l3TunnelConn) completeAuthentication(authID uint64, token string, authE
 	}
 	ct.sendMu.Lock()
 	defer ct.sendMu.Unlock()
-	_, packets := c.conntrackMgr.completeAuth(authID, token, authErr)
+	_, authMeta, packets := c.conntrackMgr.completeAuth(authID, token, authErr)
 	if authErr != nil {
 		return
 	}
 	for _, packet := range packets {
-		if err := c.writeAuthenticatedPacket(ct, ct.authMeta, ct.appID, ct.nodeGroupID, token, packet); err != nil {
+		if err := c.writeAuthenticatedPacket(ct, authMeta, ct.appID, ct.nodeGroupID, token, packet); err != nil {
 			log.DebugPrintf("l3-tunnel flush authenticated packet failed: %v", err)
 			_ = c.Close()
 			return

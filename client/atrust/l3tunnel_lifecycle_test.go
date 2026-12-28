@@ -1985,3 +1985,9 @@ func TestIPv6FragmentsPreserveNextHeaderAndPayload(t *testing.T) {
 		t.Fatalf("bad IPv6 reassembly: %v", err)
 	}
 }
+
+func TestConntrackDefaultExpiryMatchesReference(t *testing.T) {
+	if tcpOutboundSynTTL != 120*time.Second || tcpInboundSynTTL != 60*time.Second || tcpResetTTL != 10*time.Second || defaultConntrackTTL != 90*time.Second || udpConntrackTTL != 180*time.Second {
+		t.Fatal("unexpected defaults for initial, TCP or UDP conntrack expiry")
+	}
+}

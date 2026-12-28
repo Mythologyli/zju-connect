@@ -14,16 +14,16 @@ import (
 const (
 	defaultConntrackMaxEntries = 16384
 	defaultPendingPacketLimit  = 1024
-	tcpOutboundSynTTL          = 60 * time.Second
-	tcpInboundSynTTL           = 120 * time.Second
+	tcpOutboundSynTTL          = 120 * time.Second
+	tcpInboundSynTTL           = 60 * time.Second
 	tcpSynAckTTL               = 60 * time.Second
-	tcpResetTTL                = 90 * time.Second
+	tcpResetTTL                = 10 * time.Second
 	tcpInboundFirstClosedTTL   = 120 * time.Second
 	tcpOutboundFirstClosedTTL  = 30 * time.Second
 	tcpEstablishedTTL          = 6 * time.Hour
-	udpConntrackTTL            = 120 * time.Second
+	udpConntrackTTL            = 180 * time.Second
 	icmpConntrackTTL           = 30 * time.Second
-	defaultConntrackTTL        = 60 * time.Second
+	defaultConntrackTTL        = 90 * time.Second
 )
 
 const (
@@ -266,23 +266,25 @@ func (ct *conntrack) observeTCPFin(flags uint16, direction int) {
 }
 
 func (m *conntrackMgr) markAuth(authID uint64, token string, err error) {
-	m.completeAuth(authID, token, err)
+	_, _, _ = m.completeAuth(authID, token, err)
 }
 
-func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*conntrack, [][]byte) {
+func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*conntrack, packetMeta, [][]byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ct := m.byID[authID]
 	if ct == nil {
-		return nil, nil
+		return nil, packetMeta{}, nil
 	}
 	select {
 	case <-ct.authCh:
-		return nil, nil
+		return nil, packetMeta{}, nil
 	default:
 	}
 	packets := ct.pending
 	ct.pending = nil
+	ct.authDeadline = time.Time{}
+	authMeta := ct.authMeta
 	if token != "" {
 		ct.connectToken = token
 	}
@@ -290,9 +292,9 @@ func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*co
 	close(ct.authCh)
 	if err != nil {
 		m.removeIndexesLocked(ct)
-		return ct, nil
+		return ct, authMeta, nil
 	}
-	return ct, packets
+	return ct, authMeta, packets
 }
 
 func (m *conntrackMgr) cachePacket(ct *conntrack, meta packetMeta, packet []byte) (bool, error) {
@@ -351,9 +353,21 @@ func (m *conntrackMgr) nextAuthBatch(limit int) ([]conntrackAuthJob, bool) {
 	return jobs, more
 }
 
+func (m *conntrackMgr) releaseUnsentAuth(jobs []conntrackAuthJob) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, job := range jobs {
+		ct := job.conntrack
+		if m.byID[ct.authID] == ct && ct.authDeadline.IsZero() && len(ct.pending) != 0 {
+			ct.authStarted = 0
+		}
+	}
+}
+
 func (m *conntrackMgr) markAuthSent(authID uint64, deadline time.Time) {
 	m.mu.Lock()
-	if ct := m.byID[authID]; ct != nil {
+	// A fast retry response can release the reservation before Write returns.
+	if ct := m.byID[authID]; ct != nil && ct.authStarted != 0 {
 		select {
 		case <-ct.authCh:
 		default:
