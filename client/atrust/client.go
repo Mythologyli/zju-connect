@@ -736,8 +736,25 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	// The event channel is independent of the periodic refresh timer.
 	{
 		maintenance := sess.WithContext(c.lifecycleCtx)
+		var resources func(context.Context) (auth.LoginResult, error)
+		if !resumed {
+			resources = func(ctx context.Context) (auth.LoginResult, error) {
+				body, resourceErr := maintenance.ClientResource()
+				if resourceErr == nil {
+					resourceErr = c.refreshResources(ctx, body, func(groups map[string]NodeGroup) map[string]string {
+						return getBestNodes(ctx, groups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
+					})
+				}
+				if errors.Is(resourceErr, auth.ErrSessionInvalid) {
+					return auth.LoginResult{}, resourceErr
+				}
+				// A valid response can rotate the SID even when its policy cannot be installed.
+				snap, err := maintenance.Snapshot()
+				return snap, errors.Join(err, resourceErr)
+			}
+		}
 		monitor := sessionMonitor{
-			refresh: maintenance.Refresh, poll: maintenance.PollEvents, data: clientAuthData,
+			refresh: maintenance.Refresh, resources: resources, poll: maintenance.PollEvents, data: clientAuthData,
 			save: options.SaveClientData, interval: options.SessionRefreshInterval,
 			initialCheck: maintenance.SecurityRecheckPending(),
 		}
