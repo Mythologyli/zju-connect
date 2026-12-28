@@ -777,6 +777,11 @@ func (c *l3TunnelConn) setRegionalAddresses(ips []net.IP) bool {
 func (c *l3TunnelConn) handleSecondVipResp(status byte, payload []byte) {
 	if status == 0 {
 		ips := extractVIPs(payload)
+		// A malformed success is not an allocation. Leave the pending request
+		// and queue intact for the next response.
+		if len(ips) == 0 {
+			return
+		}
 		c.vipMu.Lock()
 		c.vipFlushing = true
 		c.vipMu.Unlock()
