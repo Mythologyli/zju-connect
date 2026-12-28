@@ -5,7 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
-
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -43,7 +43,7 @@ func parseIPv4VIPResponse(data []byte) (net.IP, error) {
 	return net.IPv4(data[2], data[3], data[4], data[5]), nil
 }
 
-func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
+func readIPTunnelResponses(reader io.Reader) ([]net.IP, error) {
 	method := make([]byte, 2)
 	if _, err := io.ReadFull(reader, method); err != nil {
 		return nil, err
@@ -65,6 +65,9 @@ func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
 		return nil, err
 	}
 	if authHeader[1] != 0 {
+		if err := parseIPAuthResponse(authPayload); errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, os.ErrPermission) {
+			return nil, fmt.Errorf("IP tunnel authentication status %d: %w", authHeader[1], err)
+		}
 		return nil, fmt.Errorf("IP tunnel authentication status %d", authHeader[1])
 	}
 	if err := parseIPAuthResponse(authPayload); err != nil {
@@ -79,22 +82,24 @@ func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
 	if err != nil {
 		return nil, err
 	}
-	if vipLength != 6 {
-		return nil, fmt.Errorf("unexpected non-IPv4 VIP response")
-	}
 	vipData := make([]byte, vipLength)
 	if _, err := io.ReadFull(reader, vipData); err != nil {
 		return nil, err
 	}
-	return net.IPv4(vipData[0], vipData[1], vipData[2], vipData[3]), nil
+	ips := parseVirtualIPData(vipData)
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("unsupported initial VIP length %d", len(vipData))
+	}
+	return ips, nil
 }
 
 func (c *Client) getIP(parent context.Context) error {
 	addr := c.BestNodes[c.MajorNodeGroup]
 	if addr == "" {
 		for _, node := range c.BestNodes {
-			addr = node
-			break
+			if node != "" && (addr == "" || node < addr) {
+				addr = node
+			}
 		}
 	}
 	if addr == "" {
@@ -122,19 +127,27 @@ func (c *Client) getIP(parent context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal IP tunnel auth request: %w", err)
 	}
-	msg := wrapAuthReqData(authPayload, 1)
-	if _, err := conn.Write(msg); err != nil {
+	msg := wrapAuthReqData(authPayload, c.initialAddressType(6))
+	var ips []net.IP
+	deadline, _ := ctx.Deadline()
+	err = withHandshakeDeadline(ctx, conn, deadline, func() error {
+		if _, err := conn.Write(msg); err != nil {
+			return err
+		}
+		var err error
+		ips, err = readIPTunnelResponses(conn)
 		return err
-	}
-
-	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
-	}
-	ip, err := readIPTunnelResponses(conn)
+	})
 	if err != nil {
 		return err
 	}
-	c.setIP(ip)
-	log.Printf("Received IP: %s", ip.String())
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			c.setIP(ip)
+		} else if err := c.updateIPv6(ip, true); err != nil {
+			return err
+		}
+		log.Printf("Received IP: %s", ip)
+	}
 	return nil
 }

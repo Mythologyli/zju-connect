@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"net"
 	"sort"
 	"strconv"
@@ -182,16 +183,31 @@ func (c *Client) updateBestNodes(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 		}
 
-		bestNodes := getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
-		c.BestNodesRWMutex.Lock()
-		c.BestNodes = bestNodes
-		c.BestNodesRWMutex.Unlock()
-
-		c.l3TunnelMu.Lock()
-		tunnel := c.l3Tunnel
-		c.l3TunnelMu.Unlock()
-		if tunnel != nil {
-			tunnel.evictStaleConns(bestNodes, c.MajorNodeGroup)
+		c.BestNodesRWMutex.RLock()
+		groups, revision := c.NodeGroups, c.nodeRevision
+		c.BestNodesRWMutex.RUnlock()
+		best := getBestNodes(ctx, groups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
+		if ctx.Err() != nil {
+			return
 		}
+		c.BestNodesRWMutex.Lock()
+		if ctx.Err() != nil || c.nodeRevision != revision {
+			c.BestNodesRWMutex.Unlock()
+			continue
+		}
+		best = retainReachableNodes(groups, c.BestNodes, best)
+		if maps.Equal(c.BestNodes, best) {
+			c.BestNodesRWMutex.Unlock()
+			continue
+		}
+		c.BestNodes = best
+		c.nodeRevision++
+
+		c.BestNodesRWMutex.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+
+		c.evictStaleNodes()
 	}
 }

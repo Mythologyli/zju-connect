@@ -57,6 +57,7 @@ type SetupOptions struct {
 }
 
 type Client struct {
+	l3Flows      sync.Map // connTrackKey -> *l3Flow, scoped to a live proxy socket
 	Username     string
 	SID          string
 	DeviceID     string
@@ -64,8 +65,8 @@ type Client struct {
 	ConnectionID string
 	SignKey      string
 
-	tcpSessionRevision uint64
 	sessionMu          sync.RWMutex
+	tcpSessionRevision uint64
 	sessionErr         error
 	refreshDone        chan struct{}
 	sessionFailure     chan error
@@ -89,9 +90,12 @@ type Client struct {
 	BestNodes        map[string]string
 	BestNodesRWMutex sync.RWMutex
 
-	ipChanged chan struct{}
-	ipMu      sync.RWMutex
-	ip        net.IP // Client IP
+	ipChanged         chan struct{}
+	ipMu              sync.RWMutex
+	ipv6ApplyMu       sync.Mutex
+	ip                net.IP // Client IP
+	ipv6              net.IP
+	ipv6UpdateHandler func(net.IP) error
 
 	ipUpdateMu      sync.RWMutex
 	ipUpdateHandler func(net.IP) error
@@ -99,15 +103,18 @@ type Client struct {
 	l3Tunnel   *L3Tunnel
 	l3TunnelMu sync.Mutex
 
-	setupMu          sync.Mutex
-	workerMu         sync.Mutex
-	nodeDone         chan struct{}
-	lifecycleCtx     context.Context
-	lifecycleCancel  context.CancelFunc
-	closeOnce        sync.Once
-	underlayDialer   client.UnderlayDialer
-	tlsKeyLogWriter  io.Writer
-	tcpTunnelZeroRTT bool
+	setupMu           sync.Mutex
+	workerMu          sync.Mutex
+	ipv6Workers       sync.WaitGroup
+	nodeDone          chan struct{}
+	lifecycleCtx      context.Context
+	lifecycleCancel   context.CancelFunc
+	closeOnce         sync.Once
+	underlayDialer    client.UnderlayDialer
+	tlsKeyLogWriter   io.Writer
+	l3SecondVIP       bool
+	l3AddressFamilies bool
+	tcpTunnelZeroRTT  bool
 }
 
 func NewClient(options ClientOptions) *Client {
@@ -120,7 +127,6 @@ func NewClient(options ClientOptions) *Client {
 		SignKey:         options.Session.SignKey,
 		underlayDialer:  options.UnderlayDialer,
 		tlsKeyLogWriter: options.TLSKeyLogWriter,
-		rootCAs:         options.RootCAs,
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
 		sessionFailure:  make(chan error, 1),
@@ -147,6 +153,7 @@ func (c *Client) Close() {
 			<-done
 		}
 		c.closeL3()
+		c.ipv6Workers.Wait()
 	})
 }
 
@@ -163,10 +170,172 @@ func (c *Client) IP() (net.IP, error) {
 	c.ipMu.RLock()
 	defer c.ipMu.RUnlock()
 	if c.ip == nil {
+		if c.ipv6 != nil {
+			return append(net.IP(nil), c.ipv6...), nil
+		}
 		return nil, errors.New("IP not available")
 	}
 
 	return append(net.IP(nil), c.ip.To4()...), nil
+}
+
+func (c *Client) IPv6() net.IP {
+	c.ipMu.RLock()
+	defer c.ipMu.RUnlock()
+	return append(net.IP(nil), c.ipv6...)
+}
+
+func (c *Client) SetIPv6UpdateHandler(handler func(net.IP) error) {
+	c.ipUpdateMu.Lock()
+	c.ipv6UpdateHandler = handler
+	c.ipUpdateMu.Unlock()
+	if handler != nil {
+		c.prepareIPv6Regions()
+	}
+}
+
+// A platform with only an IPv4 VIP cannot originate its first IPv6 packet.
+// Start address negotiation only for configured regions carrying IPv6 L3 resources.
+func (c *Client) EnsureIPv6VIP(ctx context.Context, destination net.IP, protocol string, port int) error {
+	if c.IPv6() != nil {
+		return nil
+	}
+	if !c.l3SecondVIP && !c.l3AddressFamilies {
+		return errors.New("IPv6 VIP not allocated and secondary address allocation is unavailable")
+	}
+	res, ok := matchL3IPResource(c.currentResourceIndex(), destination, protocol, port)
+	if rule, found := ctx.Value(resolve.ContextKeyDomainResource).(client.DomainResource); found {
+		host, _ := ctx.Value(resolve.ContextKeyResolveHost).(string)
+		proto := 17
+		if protocol == "tcp" {
+			proto = 6
+		}
+		ok = host != "" && c.allowsL3(packetMeta{domain: domainForRule(host, rule), proto: proto, dstIP: destination, dstPort: uint16(port)}, rule.AppID, rule.NodeGroupID)
+		res.NodeGroupID = rule.NodeGroupID
+	}
+	if !ok {
+		return fmt.Errorf("no matching IPv6 L3 resource: %w", client.ErrResourceNotFound)
+	}
+	c.l3TunnelMu.Lock()
+	tunnel := c.l3Tunnel
+	c.l3TunnelMu.Unlock()
+	if tunnel == nil {
+		return errors.New("L3 tunnel unavailable")
+	}
+	conn, err := tunnel.getConnForFamily(res.NodeGroupID, ctx.Done(), 4)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	conn.vipMu.Lock()
+	if conn.hasRegionalAddress(6) {
+		conn.vipMu.Unlock()
+		if c.IPv6() == nil {
+			return errors.New("IPv6 VIP was not installed by the stack")
+		}
+		return nil
+	}
+	if !c.l3SecondVIP {
+		conn.vipMu.Unlock()
+		return errors.New("region did not allocate IPv6 and secondary address allocation is unavailable")
+	}
+	conn.startSecondVIPLocked()
+	done := conn.vipRequestStop
+	conn.vipMu.Unlock()
+	select {
+	case <-done:
+		conn.vipMu.Lock()
+		ready := conn.hasRegionalAddress(6)
+		conn.vipMu.Unlock()
+		if !ready || c.IPv6() == nil {
+			return errors.New("region did not provide a usable IPv6 VIP")
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-conn.closeCh:
+		return net.ErrClosed
+	}
+}
+
+func (c *Client) prepareIPv6Regions() {
+	if (!c.l3SecondVIP && !c.l3AddressFamilies) || c.IPv6() != nil {
+		return
+	}
+	c.l3TunnelMu.Lock()
+	tunnel := c.l3Tunnel
+	c.l3TunnelMu.Unlock()
+	if tunnel == nil {
+		return
+	}
+	resources, err := c.IPResources()
+	if err != nil {
+		return
+	}
+	groups := make(map[string]struct{})
+	for _, resource := range resources {
+		if resource.IPMin.To16() == nil || resource.IPMin.To4() != nil || (resource.Protocol == "tcp" && !resource.EnableTCPPrefL3) {
+			continue
+		}
+		groups[resource.NodeGroupID] = struct{}{}
+	}
+	// Serialize worker registration with Close's post-cancellation barrier.
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+	ctx := c.lifecycleCtx
+	if ctx.Err() != nil {
+		return
+	}
+	for group := range groups {
+		c.ipv6Workers.Go(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			conn, err := tunnel.getConnForFamily(group, ctx.Done(), 4)
+			if err != nil {
+				return
+			}
+			conn.vipMu.Lock()
+			defer conn.vipMu.Unlock()
+			if ctx.Err() == nil && c.l3SecondVIP && !conn.hasRegionalAddress(6) {
+				conn.startSecondVIPLocked()
+			}
+		})
+	}
+}
+
+func (c *Client) updateIPv6(ip net.IP, initial bool) error {
+	if ip.To4() != nil || ip.To16() == nil {
+		return errors.New("invalid IPv6 VIP")
+	}
+	c.ipv6ApplyMu.Lock()
+	defer c.ipv6ApplyMu.Unlock()
+	if ip.Equal(c.IPv6()) {
+		return nil
+	}
+	c.ipUpdateMu.RLock()
+	handler := c.ipv6UpdateHandler
+	c.ipUpdateMu.RUnlock()
+	if !initial {
+		if handler == nil {
+			return errors.New("network stack does not support IPv6 VIP updates")
+		}
+		if err := handler(append(net.IP(nil), ip.To16()...)); err != nil {
+			return err
+		}
+	}
+	c.ipMu.Lock()
+	c.ipv6 = append(net.IP(nil), ip.To16()...)
+	if c.ip == nil && c.ipChanged != nil {
+		select {
+		case c.ipChanged <- struct{}{}:
+		default:
+		}
+	}
+	c.ipMu.Unlock()
+	return nil
 }
 
 func (c *Client) setIP(ip net.IP) {
@@ -448,6 +617,8 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	if err != nil {
 		return nil, err
 	}
+	c.l3AddressFamilies = parsedServerVersion.Data.Capacities.ClientResource.TunV6.Version != ""
+	c.l3SecondVIP = parsedServerVersion.Data.Capacities.SpaSupportIPv6.Version != ""
 	c.tcpTunnelZeroRTT = parsedServerVersion.TCPTunnelZeroRTT()
 	log.Printf("aTrust TCP tunnel zero-RTT: %t", c.tcpTunnelZeroRTT)
 
@@ -530,6 +701,9 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		}
 		if ip, err := c.IP(); err == nil {
 			c.underlayDialer.ExcludeIP(ip)
+		}
+		if ip6 := c.IPv6(); ip6 != nil {
+			c.underlayDialer.ExcludeIP(ip6)
 		}
 	}
 	if err := setupCtx.Err(); err != nil {

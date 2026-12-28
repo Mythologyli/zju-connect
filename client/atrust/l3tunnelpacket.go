@@ -1,6 +1,7 @@
 package atrust
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,33 +14,65 @@ import (
 	"github.com/mythologyli/zju-connect/internal/ipresource"
 	"github.com/mythologyli/zju-connect/internal/zctcpip"
 	"github.com/mythologyli/zju-connect/log"
+	"github.com/mythologyli/zju-connect/resolve"
 )
 
-func (t *L3Tunnel) processIPV4(packet zctcpip.IPv4Packet) error {
-	protocol := ""
-	port := -1
-	switch packet.Protocol() {
-	case zctcpip.TCP:
-		protocol = "tcp"
-		port = int(zctcpip.TCPPacket(packet.Payload()).DestinationPort())
-	case zctcpip.UDP:
-		protocol = "udp"
-		port = int(zctcpip.UDPPacket(packet.Payload()).DestinationPort())
-	case zctcpip.ICMP:
-		protocol = "icmp"
-	default:
-		return fmt.Errorf("protocol %d: %w", packet.Protocol(), client.ErrResourceNotFound)
+func (t *L3Tunnel) processIPPacket(packet zctcpip.IPv4Packet) error {
+	meta, resource, err := t.packetResource(packet)
+	if err != nil {
+		return err
 	}
+	return t.writePolicyPacket(packet, resource.AppID, resource.NodeGroupID, nil, meta)
+}
 
-	resource, ok := matchL3IPResource(t.resourceIndex, packet.DestinationIP(), protocol, port)
+func (t *L3Tunnel) packetResource(packet zctcpip.IPv4Packet) (packetMeta, client.IPResource, error) {
+	meta, err := buildPacketMeta(packet)
+	if err != nil {
+		return packetMeta{}, client.IPResource{}, fmt.Errorf("%w: %v", client.ErrResourceNotFound, err)
+	}
+	meta.key = connTrackKey(meta)
+	var flow *l3Flow
+	if t.client != nil {
+		flow = t.client.registeredL3Flow(meta.key)
+	}
+	return t.resourceForFlow(meta, flow)
+}
+
+func (c *Client) registeredL3Flow(key string) *l3Flow {
+	value, _ := c.l3Flows.Load(key)
+	flow, _ := value.(*l3Flow)
+	return flow
+}
+
+// A registered proxy socket is bound to either its original DNS policy or a
+// literal IP. Recheck that source against the live snapshot on every packet.
+func (t *L3Tunnel) resourceForFlow(meta packetMeta, flow *l3Flow) (packetMeta, client.IPResource, error) {
+	if flow != nil {
+		if flow.byDomain {
+			meta.domain = flow.domain
+			if meta.domain.host == "" || strings.ContainsAny(meta.domain.host, "*?") || !t.client.allowsL3(meta, flow.appID, flow.group) {
+				return packetMeta{}, client.IPResource{}, client.ErrResourceNotFound
+			}
+			return meta, client.IPResource{AppID: flow.appID, NodeGroupID: flow.group}, nil
+		}
+	}
+	protocol, port := protoName(meta.proto), int(meta.dstPort)
+	if byte(meta.proto) == zctcpip.ICMP || byte(meta.proto) == zctcpip.ICMPv6 {
+		port = -1
+	}
+	index := t.resourceIndex
+	if t.client != nil {
+		index = t.client.currentResourceIndex()
+	}
+	resource, ok := matchL3IPResource(index, meta.dstIP, protocol, port)
 	if ok {
-		return t.writePacket(packet, resource.AppID, resource.NodeGroupID)
+		return meta, resource, nil
 	}
 
 	if port != -1 {
-		return fmt.Errorf("%s:%d, [%s]: %w", packet.DestinationIP(), port, protocol, client.ErrResourceNotFound)
+		return packetMeta{}, client.IPResource{}, fmt.Errorf("%s:%d, [%s]: %w", meta.dstIP, port, protocol, client.ErrResourceNotFound)
 	}
-	return fmt.Errorf("%s, [%s]: %w", packet.DestinationIP(), protocol, client.ErrResourceNotFound)
+	return packetMeta{}, client.IPResource{}, fmt.Errorf("%s, [%s]: %w", meta.dstIP, protocol, client.ErrResourceNotFound)
 }
 
 func matchL3IPResource(index *ipresource.Index, destination net.IP, protocol string, port int) (client.IPResource, bool) {
@@ -48,14 +81,46 @@ func matchL3IPResource(index *ipresource.Index, destination net.IP, protocol str
 	})
 }
 
-func (t *L3Tunnel) writePacket(packet zctcpip.IPv4Packet, appID, nodeGroupID string) error {
+type l3Flow struct {
+	domain       l3Domain
+	byDomain     bool
+	appID, group string
+}
+
+// RegisterL3Flow keeps the DNS choice for one virtual socket.
+// Reuse of a destination IP by another name must not transfer its authorization.
+func (c *Client) RegisterL3Flow(ctx context.Context, proto int, src, dst net.IP, sport, dport uint16) func() {
+	family := 4
+	if dst.To4() == nil {
+		family = 6
+	}
+	key := connTrackKey(packetMeta{atype: family, proto: proto, srcIP: src, dstIP: dst, srcPort: sport, dstPort: dport})
+	flow := &l3Flow{}
+	if rule, ok := ctx.Value(resolve.ContextKeyDomainResource).(client.DomainResource); ok {
+		host, _ := ctx.Value(resolve.ContextKeyResolveHost).(string)
+		flow.byDomain = true
+		flow.domain = domainForRule(host, rule)
+		flow.appID, flow.group = rule.AppID, rule.NodeGroupID
+	}
+	c.l3Flows.Store(key, flow)
+	return func() { c.l3Flows.CompareAndDelete(key, flow) }
+}
+
+func (t *L3Tunnel) writePacket(packet zctcpip.IPv4Packet, appID, nodeGroupID string, stop <-chan struct{}) error {
 	meta, err := buildPacketMeta(packet)
 	if err != nil {
 		return err
 	}
 	meta.key = connTrackKey(meta)
+	return t.writePolicyPacket(packet, appID, nodeGroupID, stop, meta)
+}
 
-	conn, err := t.getConn(nodeGroupID)
+func (t *L3Tunnel) writePolicyPacket(packet []byte, appID, nodeGroupID string, stop <-chan struct{}, meta packetMeta) error {
+	family := byte(1)
+	if meta.dstIP.To4() == nil {
+		family = 4
+	}
+	conn, err := t.getConnForFamily(nodeGroupID, stop, family)
 	if err != nil {
 		if isClosedConnErr(err) {
 			log.Printf("Drop packet while l3-tunnel reconnects after connection failure: %v", err)
@@ -69,9 +134,9 @@ func (t *L3Tunnel) writePacket(packet zctcpip.IPv4Packet, appID, nodeGroupID str
 	for retry := 0; retry < 1 && isClosedConnErr(err); retry++ {
 		// If the cached tunnel conn was closed by network flaps, evict it and retry.
 		log.Printf("Write packet failed with closed connection, evicting conn and retrying: %v", err)
-		t.evictConn(nodeGroupID, conn)
+		t.evictConnForFamily(nodeGroupID, conn, family)
 		t.startReconnect(nodeGroupID)
-		retryConn, retryErr := t.getConn(nodeGroupID)
+		retryConn, retryErr := t.getConnForFamily(nodeGroupID, stop, family)
 		if retryErr != nil {
 			if isClosedConnErr(retryErr) {
 				err = retryErr
@@ -88,7 +153,7 @@ func (t *L3Tunnel) writePacket(packet zctcpip.IPv4Packet, appID, nodeGroupID str
 	}
 	if isClosedConnErr(err) {
 		log.Printf("Drop packet while l3-tunnel reconnect remains unavailable: %v", err)
-		t.evictConn(nodeGroupID, conn)
+		t.evictConnForFamily(nodeGroupID, conn, family)
 		t.startReconnect(nodeGroupID)
 		return nil
 	}
@@ -112,40 +177,66 @@ func isAuthTimeoutErr(err error) bool {
 	return errors.Is(err, errL3TunnelAuthTimeout)
 }
 
-func buildPacketMeta(packet zctcpip.IPv4Packet) (packetMeta, error) {
-	if packet.Protocol() == zctcpip.ICMP {
-		return packetMeta{
-			atype:   4,
-			proto:   int(packet.Protocol()),
-			srcIP:   packet.SourceIP(),
-			dstIP:   packet.DestinationIP(),
-			srcPort: 0,
-			dstPort: 0,
-		}, nil
+func buildPacketMeta(packet []byte) (packetMeta, error) {
+	meta, body, err := innerIPPacket(packet)
+	if err != nil {
+		return packetMeta{}, err
 	}
-
-	var srcPort, dstPort uint16
-	switch packet.Protocol() {
-	case zctcpip.TCP:
-		tcpPacket := zctcpip.TCPPacket(packet.Payload())
-		srcPort = tcpPacket.SourcePort()
-		dstPort = tcpPacket.DestinationPort()
-	case zctcpip.UDP:
-		udpPacket := zctcpip.UDPPacket(packet.Payload())
-		srcPort = udpPacket.SourcePort()
-		dstPort = udpPacket.DestinationPort()
+	if meta.atype == 6 {
+		switch byte(meta.proto) {
+		case zctcpip.TCP:
+			if len(body) < 20 {
+				return packetMeta{}, io.ErrUnexpectedEOF
+			}
+		case zctcpip.UDP:
+			if len(body) < 8 {
+				return packetMeta{}, io.ErrUnexpectedEOF
+			}
+		case zctcpip.ICMPv6:
+			if len(body) < 4 {
+				return packetMeta{}, io.ErrUnexpectedEOF
+			}
+		}
+	}
+	switch byte(meta.proto) {
+	case zctcpip.TCP, zctcpip.UDP:
+		if len(body) < 4 {
+			return packetMeta{}, fmt.Errorf("incomplete transport header")
+		}
+		meta.srcPort = binary.BigEndian.Uint16(body[:2])
+		meta.dstPort = binary.BigEndian.Uint16(body[2:4])
+	case zctcpip.ICMP, zctcpip.ICMPv6:
 	default:
-		return packetMeta{}, fmt.Errorf("unsupported protocol %d", packet.Protocol())
+		return packetMeta{}, fmt.Errorf("unsupported IP protocol %d", meta.proto)
 	}
+	meta.srcIP = append(net.IP(nil), meta.srcIP...)
+	meta.dstIP = append(net.IP(nil), meta.dstIP...)
+	return meta, nil
+}
 
-	return packetMeta{
-		atype:   4,
-		proto:   int(packet.Protocol()),
-		srcIP:   packet.SourceIP(),
-		dstIP:   packet.DestinationIP(),
-		srcPort: srcPort,
-		dstPort: dstPort,
-	}, nil
+func innerIPPacket(packet []byte) (packetMeta, []byte, error) {
+	if len(packet) == 0 {
+		return packetMeta{}, nil, io.ErrUnexpectedEOF
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		ip := zctcpip.IPv4Packet(packet)
+		if !ip.Valid() || ip.HeaderLen() < 20 {
+			return packetMeta{}, nil, fmt.Errorf("invalid IPv4 header")
+		}
+		return packetMeta{atype: 4, proto: int(ip.Protocol()), srcIP: ip.SourceIP(), dstIP: ip.DestinationIP()}, ip.Payload(), nil
+	case 6:
+		if len(packet) < 40 {
+			return packetMeta{}, nil, io.ErrUnexpectedEOF
+		}
+		size := 40 + int(binary.BigEndian.Uint16(packet[4:6]))
+		if size > len(packet) {
+			return packetMeta{}, nil, io.ErrUnexpectedEOF
+		}
+		return packetMeta{atype: 6, proto: int(packet[6]), srcIP: net.IP(packet[8:24]), dstIP: net.IP(packet[24:40])}, packet[40:size], nil
+	default:
+		return packetMeta{}, nil, fmt.Errorf("unknown IP version %d", packet[0]>>4)
+	}
 }
 
 func logPacket(direction string, packet []byte) {
@@ -206,31 +297,6 @@ func logPacket(direction string, packet []byte) {
 		log.DebugPrintf("l3-tunnel %s ipver %d len=%d", direction, version, len(packet))
 	}
 	log.DebugDumpHex(packet)
-}
-
-func innerIPPacket(packet []byte) (packetMeta, []byte, error) {
-	if len(packet) == 0 {
-		return packetMeta{}, nil, io.ErrUnexpectedEOF
-	}
-	switch packet[0] >> 4 {
-	case 4:
-		ip := zctcpip.IPv4Packet(packet)
-		if !ip.Valid() || ip.HeaderLen() < 20 {
-			return packetMeta{}, nil, fmt.Errorf("invalid IPv4 header")
-		}
-		return packetMeta{atype: 4, proto: int(ip.Protocol()), srcIP: ip.SourceIP(), dstIP: ip.DestinationIP()}, ip.Payload(), nil
-	case 6:
-		if len(packet) < 40 {
-			return packetMeta{}, nil, io.ErrUnexpectedEOF
-		}
-		size := 40 + int(binary.BigEndian.Uint16(packet[4:6]))
-		if size > len(packet) {
-			return packetMeta{}, nil, io.ErrUnexpectedEOF
-		}
-		return packetMeta{atype: 6, proto: int(packet[6]), srcIP: net.IP(packet[8:24]), dstIP: net.IP(packet[24:40])}, packet[40:size], nil
-	default:
-		return packetMeta{}, nil, fmt.Errorf("unknown IP version %d", packet[0]>>4)
-	}
 }
 
 // sendIPv4Fragments divides the authenticated inner datagram, preserving its

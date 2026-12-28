@@ -47,6 +47,7 @@ type conntrackAuthJob struct {
 }
 
 type conntrack struct {
+	domain       l3Domain
 	key          string
 	authID       uint64
 	connectToken string
@@ -107,7 +108,7 @@ func (m *conntrackMgr) getByAuthResponseIP(ip authIP) *conntrack {
 	defer m.mu.Unlock()
 	for _, ct := range m.byKey {
 		meta := ct.authMeta
-		if authIPType(meta.atype) == ip.Atype && meta.srcPort == ip.SrcPort && meta.dstPort == ip.DestPort &&
+		if meta.proto == ip.Protocol && authIPType(meta.atype) == ip.Atype && meta.srcPort == ip.SrcPort && meta.dstPort == ip.DestPort &&
 			meta.srcIP.Equal(net.ParseIP(ip.SrcAddr)) && meta.dstIP.Equal(net.ParseIP(ip.DestAddr)) {
 			return ct
 		}
@@ -116,17 +117,27 @@ func (m *conntrackMgr) getByAuthResponseIP(ip authIP) *conntrack {
 }
 
 func (m *conntrackMgr) getOrCreate(key, appID, nodeGroupID string) *conntrack {
+	return m.flowForPacket(packetMeta{key: key}, appID, nodeGroupID)
+}
+
+func (m *conntrackMgr) flowForPacket(meta packetMeta, appID, nodeGroupID string) *conntrack {
+	key := meta.key
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	m.removeExpiredLocked(now)
 	if ct := m.byKey[key]; ct != nil {
-		ct.lastSeen = now
-		m.lru.MoveToBack(ct.lruElement)
-		return ct
+		if ct.appID == appID && ct.nodeGroupID == nodeGroupID && ct.domain == meta.domain {
+			ct.lastSeen = now
+			m.lru.MoveToBack(ct.lruElement)
+			return ct
+		}
+		m.removeLocked(ct, errConntrackEvicted)
 	}
 	m.nextAuthID++
 	ct := &conntrack{
+		domain:      meta.domain,
+		authMeta:    meta,
 		key:         key,
 		authID:      m.nextAuthID,
 		appID:       appID,
@@ -159,15 +170,15 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 	now := m.now()
 	ct.lastSeen = now
 	m.lru.MoveToBack(ct.lruElement)
-	ipPacket := zctcpip.IPv4Packet(packet)
-	if !ipPacket.Valid() {
+	meta, body, err := innerIPPacket(packet)
+	if err != nil {
 		ct.expiresAt = now.Add(defaultConntrackTTL)
 		return true
 	}
-	ct.authMeta.proto = int(ipPacket.Protocol())
-	switch ipPacket.Protocol() {
+	ct.authMeta.proto = meta.proto
+	switch byte(meta.proto) {
 	case zctcpip.TCP:
-		tcpPacket := zctcpip.TCPPacket(ipPacket.Payload())
+		tcpPacket := zctcpip.TCPPacket(body)
 		if !tcpPacket.Valid() {
 			ct.expiresAt = now.Add(defaultConntrackTTL)
 			return true
@@ -180,7 +191,7 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 		ct.expiresAt = now.Add(ct.tcpTTL)
 	case zctcpip.UDP:
 		ct.expiresAt = now.Add(udpConntrackTTL)
-	case zctcpip.ICMP:
+	case zctcpip.ICMP, zctcpip.ICMPv6:
 		ct.expiresAt = now.Add(icmpConntrackTTL)
 	default:
 		ct.expiresAt = now.Add(defaultConntrackTTL)
@@ -450,6 +461,14 @@ func (m *conntrackMgr) removeExpiredLocked(now time.Time) {
 func (m *conntrackMgr) removeOldestLocked() {
 	if element := m.lru.Front(); element != nil {
 		m.removeLocked(element.Value.(*conntrack), errConntrackEvicted)
+	}
+}
+
+func (m *conntrackMgr) discard(ct *conntrack, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.byID[ct.authID] == ct {
+		m.removeLocked(ct, err)
 	}
 }
 
