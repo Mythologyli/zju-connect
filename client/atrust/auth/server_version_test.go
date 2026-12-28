@@ -33,7 +33,7 @@ func TestServerVersionInfoSelectsTCPTunnelZeroRTT(t *testing.T) {
 }
 
 func TestServerVersionInfoFetchesAndValidatesManifest(t *testing.T) {
-	manifest := `{"code":0,"data":{"capacities":{"zeroRTT":{"version":"1.0.0.0"}},"options":{"tun0rtt":{"enable":true}}}}`
+	manifest := `{"code":0,"data":{"capacities":{"tun0rtt":{"version":"1.0.0.0"}},"options":{"tun0rtt":{"enable":true}}}}`
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/public/manifest" {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
@@ -45,6 +45,10 @@ func TestServerVersionInfoFetchesAndValidatesManifest(t *testing.T) {
 	got, err := newTLSTestSession(server).ServerVersionInfo()
 	if err != nil {
 		t.Fatal(err)
+	}
+	info, err := ParseServerVersionInfo(got)
+	if err != nil || !info.TCPTunnelZeroRTT() {
+		t.Fatalf("tun0rtt capability missing: %v", err)
 	}
 	if string(got) != manifest {
 		t.Fatalf("ServerVersionInfo() = %q, want %q", got, manifest)

@@ -89,6 +89,9 @@ type ServerVersionInfo struct {
 			SpaSupportIPv6 struct {
 				Version string `json:"version"`
 			} `json:"spaSupportIPv6"`
+			Tun0RTT struct {
+				Version string `json:"version"`
+			} `json:"tun0rtt"`
 			ZeroRTT struct {
 				Version string `json:"version"`
 			} `json:"zeroRTT"`
@@ -113,7 +116,7 @@ func ParseServerVersionInfo(data []byte) (ServerVersionInfo, error) {
 }
 
 func (i ServerVersionInfo) TCPTunnelZeroRTT() bool {
-	return i.Data.Capacities.ZeroRTT.Version != "" && i.Data.Options.Tun0RTT.Enable
+	return (i.Data.Capacities.Tun0RTT.Version != "" || i.Data.Capacities.ZeroRTT.Version != "") && i.Data.Options.Tun0RTT.Enable
 }
 
 type Session struct {
