@@ -21,6 +21,7 @@ import (
 	"github.com/mythologyli/zju-connect/internal/ipresource"
 	"github.com/mythologyli/zju-connect/internal/keylog"
 	"github.com/mythologyli/zju-connect/log"
+	"github.com/mythologyli/zju-connect/resolve"
 	"github.com/mythologyli/zju-connect/underlay"
 	"inet.af/netaddr"
 )
@@ -68,14 +69,19 @@ type Client struct {
 	refreshDone    chan struct{}
 	sessionFailure chan error
 
-	serverAddress   string
-	ipResources     []client.IPResource
-	resourceIndex   *ipresource.Index
-	domainResources client.DomainResources
-	ipSet           *netaddr.IPSet
-	dnsResource     map[string][]net.IP
-	dnsServer       string
-	dnsServers      []string
+	resourceApplyMu  sync.Mutex
+	resourceSnapshot *client.ResourceSnapshot
+	resourceChanged  chan struct{}
+	nodeRevision     uint64
+	serverAddress    string
+	ipResources      []client.IPResource
+	resourceIndex    *ipresource.Index
+	domainIndex      *resolve.DomainResourceIndex
+	domainResources  client.DomainResources
+	ipSet            *netaddr.IPSet
+	dnsResource      map[string][]net.IP
+	dnsServer        string
+	dnsServers       []string
 
 	MajorNodeGroup   string
 	NodeGroups       map[string]NodeGroup
@@ -201,6 +207,8 @@ func (c *Client) applyIPUpdate(ip net.IP) error {
 }
 
 func (c *Client) IPSet() (*netaddr.IPSet, error) {
+	c.BestNodesRWMutex.RLock()
+	defer c.BestNodesRWMutex.RUnlock()
 	if c.ipSet == nil {
 		return nil, errors.New("IP set not available")
 	}
@@ -209,6 +217,8 @@ func (c *Client) IPSet() (*netaddr.IPSet, error) {
 }
 
 func (c *Client) IPResources() ([]client.IPResource, error) {
+	c.BestNodesRWMutex.RLock()
+	defer c.BestNodesRWMutex.RUnlock()
 	if c.ipResources == nil {
 		return nil, errors.New("IP resources not available")
 	}
@@ -217,6 +227,8 @@ func (c *Client) IPResources() ([]client.IPResource, error) {
 }
 
 func (c *Client) DomainResources() (client.DomainResources, error) {
+	c.BestNodesRWMutex.RLock()
+	defer c.BestNodesRWMutex.RUnlock()
 	if c.domainResources == nil {
 		return nil, errors.New("domain resources not available")
 	}
@@ -225,6 +237,8 @@ func (c *Client) DomainResources() (client.DomainResources, error) {
 }
 
 func (c *Client) DNSResource() (map[string][]net.IP, error) {
+	c.BestNodesRWMutex.RLock()
+	defer c.BestNodesRWMutex.RUnlock()
 	if c.dnsResource == nil {
 		return nil, errors.New("DNS resource not available")
 	}
@@ -233,6 +247,8 @@ func (c *Client) DNSResource() (map[string][]net.IP, error) {
 }
 
 func (c *Client) DNSServer() (string, error) {
+	c.BestNodesRWMutex.RLock()
+	defer c.BestNodesRWMutex.RUnlock()
 	if c.dnsServer == "" {
 		return "", errors.New("DNS server not available")
 	}
@@ -241,6 +257,8 @@ func (c *Client) DNSServer() (string, error) {
 }
 
 func (c *Client) DNSServers() ([]string, error) {
+	c.BestNodesRWMutex.RLock()
+	defer c.BestNodesRWMutex.RUnlock()
 	if len(c.dnsServers) == 0 {
 		return nil, errors.New("DNS servers not available")
 	}
@@ -493,7 +511,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		return nil, fmt.Errorf("failed to marshal client data: %w", err)
 	}
 
-	err = c.parseResource(resourceData)
+	err = c.replaceResources(setupCtx, resourceData, !resumed, nil)
 	if err != nil {
 		return nil, err
 	}
