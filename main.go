@@ -6,11 +6,14 @@ import (
 	"context"
 	"crypto"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +26,7 @@ import (
 	"github.com/mythologyli/zju-connect/dial"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
 	"github.com/mythologyli/zju-connect/internal/keylog"
+	"github.com/mythologyli/zju-connect/internal/privatefile"
 	"github.com/mythologyli/zju-connect/log"
 	"github.com/mythologyli/zju-connect/resolve"
 	"github.com/mythologyli/zju-connect/service"
@@ -43,16 +47,28 @@ func main() {
 	}
 
 	log.Init()
+	if err := runAndShutdown(runClient); err != nil {
+		log.Printf("ZJU-Connect stopped with errors: %v", err)
+		os.Exit(1)
+	}
+	log.Println("Shutdown ZJU-Connect success, Bye~")
+}
+
+func runAndShutdown(run func(*sync.WaitGroup) error) error {
+	var services sync.WaitGroup
+	err := run(&services)
+	log.Println("Shutdown ZJU-Connect ......")
+	return errors.Join(err, hook_func.Shutdown(&services))
+}
+
+func runClient(services *sync.WaitGroup) error {
 
 	log.Println("Start ZJU Connect " + zjuConnectVersionString())
 	if conf.DebugDump {
 		log.EnableDebug()
 	}
 	if errs := hook_func.ExecInitialFunc(context.Background(), conf); errs != nil {
-		for _, err := range errs {
-			log.Printf("Initial ZJU-Connect failed: %s", err)
-		}
-		os.Exit(1)
+		return fmt.Errorf("initialize: %w", errors.Join(errs...))
 	}
 	underlayDialer, underlayErr := underlay.New(underlay.Options{
 		InterfaceName:  conf.BindInterface,
@@ -61,12 +77,11 @@ func main() {
 		LocalDNSServer: conf.LocalDNSServer,
 	})
 	if underlayErr != nil {
-		log.Fatalf("Create underlay dialer: %v", underlayErr)
+		return fmt.Errorf("create underlay dialer: %w", underlayErr)
 	}
 	tlsKeyLogWriter, tlsKeyLogErr := keylog.Open(conf.DebugTLSLogFile)
 	if tlsKeyLogErr != nil {
-		_ = underlayDialer.Close()
-		log.Fatalf("Create TLS key log: %v", tlsKeyLogErr)
+		return errors.Join(fmt.Errorf("create TLS key log: %w", tlsKeyLogErr), underlayDialer.Close())
 	}
 	if conf.DebugPCAPFile != "" {
 		log.Printf("VPN underlay PCAP capture enabled: %s", conf.DebugPCAPFile)
@@ -75,18 +90,29 @@ func main() {
 		log.Printf("TLS key logging enabled: %s", conf.DebugTLSLogFile)
 	}
 	var vpnClient client.Client
+	// Cleanup is LIFO. Keep the capture and key log open through Client.Close.
+	hook_func.RegisterTerminalFunc("CloseUnderlayDialer", func(ctx context.Context) error { return underlayDialer.Close() })
+	if tlsKeyLogWriter != nil {
+		hook_func.RegisterTerminalFunc("CloseTLSKeyLog", func(ctx context.Context) error { return tlsKeyLogWriter.Close() })
+	}
+	hook_func.RegisterTerminalFunc("CloseVPNClient", func(ctx context.Context) error {
+		if closer, ok := vpnClient.(interface{ Close() }); ok {
+			closer.Close()
+		}
+		return nil
+	})
 	switch conf.Protocol {
 	case "easyconnect":
 		tlsCert := tls.Certificate{}
 		if conf.CertFile != "" {
 			p12Data, err := os.ReadFile(conf.CertFile)
 			if err != nil {
-				log.Fatalf("Read certificate file error: %s", err)
+				return fmt.Errorf("Read certificate file error: %w", err)
 			}
 
 			key, cert, err := pkcs12.Decode(p12Data, conf.CertPassword)
 			if err != nil {
-				log.Fatalf("Decode certificate file error: %s", err)
+				return fmt.Errorf("Decode certificate file error: %w", err)
 			}
 
 			tlsCert = tls.Certificate{
@@ -118,12 +144,7 @@ func main() {
 		log.Printf("VPN protocol: %s", conf.Protocol)
 		err := vpnClient.(*easyconnectclient.Client).Setup()
 		if err != nil {
-			vpnClient.(*easyconnectclient.Client).Close()
-			_ = underlayDialer.Close()
-			if tlsKeyLogWriter != nil {
-				_ = tlsKeyLogWriter.Close()
-			}
-			log.Fatalf("VPN client setup error: %s", err)
+			return fmt.Errorf("VPN client setup: %w", err)
 		}
 		if vpnClient.CanUseTCPTunnel() {
 			conf.TCPTunnelMode = true
@@ -135,7 +156,7 @@ func main() {
 		if conf.ResourceFile != "" {
 			resourceData, err = os.ReadFile(conf.ResourceFile)
 			if err != nil {
-				log.Fatalf("Read resource file error: %s", err)
+				return fmt.Errorf("Read resource file error: %w", err)
 			}
 		}
 
@@ -162,7 +183,7 @@ func main() {
 				OAuth2Code:    conf.OAuth2Code,
 			})
 			if err != nil {
-				log.Fatalf("Configure aTrust login: %v", err)
+				return fmt.Errorf("Configure aTrust login: %w", err)
 			}
 		}
 
@@ -181,12 +202,13 @@ func main() {
 		var saveClientDataFunc func(data []byte) error
 		if conf.ClientDataFile != "" {
 			saveClientDataFunc = func(data []byte) error {
-				return os.WriteFile(conf.ClientDataFile, data, 0600)
+				return privatefile.Replace(conf.ClientDataFile, data)
 			}
 		}
 
 		log.Printf("VPN protocol: %s", conf.Protocol)
 		clientData, err = vpnClient.(*atrustclient.Client).Setup(atrustclient.SetupOptions{
+			TCPOnly:                  conf.TCPTunnelMode,
 			ServerAddress:            conf.ServerAddress,
 			ServerPort:               conf.ServerPort,
 			LoginMethod:              loginMethod,
@@ -198,30 +220,11 @@ func main() {
 			SaveClientData:           saveClientDataFunc,
 		})
 		if err != nil {
-			vpnClient.(*atrustclient.Client).Close()
-			_ = underlayDialer.Close()
-			if tlsKeyLogWriter != nil {
-				_ = tlsKeyLogWriter.Close()
-			}
-			log.Fatalf("VPN client setup error: %s", err)
+			return fmt.Errorf("VPN client setup: %w", err)
 		}
 	}
 
 	log.Printf("VPN client started")
-	if closer, ok := vpnClient.(interface{ Close() }); ok {
-		hook_func.RegisterTerminalFunc("CloseVPNClient", func(ctx context.Context) error {
-			closer.Close()
-			return nil
-		})
-	}
-	hook_func.RegisterTerminalFunc("CloseUnderlayDialer", func(ctx context.Context) error {
-		return underlayDialer.Close()
-	})
-	if tlsKeyLogWriter != nil {
-		hook_func.RegisterTerminalFunc("CloseTLSKeyLog", func(ctx context.Context) error {
-			return tlsKeyLogWriter.Close()
-		})
-	}
 
 	ipResources, err := vpnClient.IPResources()
 	if err != nil && !conf.DisableServerConfig {
@@ -294,16 +297,24 @@ func main() {
 		}
 	}
 
+	quit := make(chan os.Signal, 1)
+	if runtime.GOOS == "windows" {
+		signal.Notify(quit, syscall.SIGINT)
+		winquit.SimulateSigTermOnQuit(quit)
+	} else {
+		signal.Notify(quit, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	}
+	defer signal.Stop(quit)
 	var vpnStack stack.Stack
 	if conf.TCPTunnelMode {
 		vpnStack, err = tcptunnel.NewStack(vpnClient)
 		if err != nil {
-			log.Fatalf("TCP Tunnel stack setup error: %s", err)
+			return fmt.Errorf("TCP Tunnel stack setup error: %w", err)
 		}
 	} else if conf.TUNMode {
 		vpnTUNStack, err := tun.NewStack(vpnClient, conf.DNSHijack, conf.FakeIP, ipResources)
 		if err != nil {
-			log.Fatalf("Tun stack setup error, make sure you are root user : %s", err)
+			return fmt.Errorf("Tun stack setup error, make sure you are root user : %w", err)
 		}
 
 		if conf.AddRoute && ipSet != nil {
@@ -324,7 +335,7 @@ func main() {
 	} else {
 		vpnStack, err = gvisor.NewStack(vpnClient)
 		if err != nil {
-			log.Fatalf("gVisor stack setup error: %s", err)
+			return fmt.Errorf("gVisor stack setup error: %w", err)
 		}
 	}
 
@@ -368,48 +379,82 @@ func main() {
 		ipAddr := net.ParseIP(customDns.IP)
 		if ipAddr == nil {
 			log.Printf("Custom DNS for host name %s is invalid, SKIP", customDns.HostName)
+			continue
 		}
 		vpnResolver.SetPermanentDNS(customDns.HostName, ipAddr)
 		log.Printf("Add custom DNS: %s -> %s\n", customDns.HostName, customDns.IP)
 	}
-	localResolver := service.NewDnsServer(vpnResolver, []string{remoteDNSServer, conf.SecondaryDNSServer})
+	localResolver := service.NewDnsServer(vpnResolver, []string{remoteDNSServer, secondaryDNSServer})
 	vpnStack.SetupResolve(localResolver)
 	vpnStack.SetupIPPool(vpnResolver.IPPool)
 
-	go vpnStack.Run()
+	if userspace, ok := vpnStack.(*gvisor.Stack); ok {
+		if err := userspace.Start(); err != nil {
+			return fmt.Errorf("start gVisor L3 link: %w", err)
+		}
+	} else {
+		go vpnStack.Run()
+	}
 
 	vpnDialer := dial.NewDialer(vpnStack, vpnResolver, ipResources, conf.ProxyAll, conf.DialDirectProxy)
 
-	if conf.DNSServerBind != "" {
-		go service.ServeDNS(conf.DNSServerBind, localResolver)
+	serviceFailed := make(chan error, 1)
+	startService := func(name string, run func() error) {
+		services.Add(1)
+		go func() {
+			defer services.Done()
+			err := run()
+			if err == nil && !hook_func.IsTerminal() {
+				err = fmt.Errorf("listener stopped unexpectedly")
+			}
+			if err != nil {
+				select {
+				case serviceFailed <- fmt.Errorf("%s: %w", name, err):
+				default:
+				}
+			}
+		}()
 	}
-	if conf.TUNMode {
-		clientIP, err := vpnClient.IP()
-		if err != nil || clientIP == nil {
-			log.Printf("Client IP unavailable, skip DNS binding: %v", err)
+	if conf.DNSServerBind != "" {
+		startService("ServeDNS", func() error { return service.ServeDNS(conf.DNSServerBind, localResolver) })
+	}
+	if conf.TUNMode && !conf.TCPTunnelMode {
+		if changing, ok := vpnClient.(service.VirtualIPSource); ok {
+			service.StartVirtualIPDNS(changing, localResolver)
 		} else {
-			go service.ServeDNS(clientIP.String()+":53", localResolver)
+			clientIP, err := vpnClient.IP()
+			if err != nil || clientIP == nil {
+				log.Printf("Client IP unavailable, skip DNS binding: %v", err)
+			} else {
+				startService("ServeDNS", func() error { return service.ServeDNS(net.JoinHostPort(clientIP.String(), "53"), localResolver) })
+			}
 		}
 	}
 
 	if conf.SocksBind != "" {
-		go service.ServeSocks5(conf.SocksBind, vpnDialer, vpnResolver, conf.SocksUser, conf.SocksPasswd)
+		startService("ServeSocks5", func() error {
+			return service.ServeSocks5(conf.SocksBind, vpnDialer, vpnResolver, conf.SocksUser, conf.SocksPasswd)
+		})
 	}
 
 	if conf.HTTPBind != "" {
-		go service.ServeHTTP(conf.HTTPBind, vpnDialer)
+		startService("ServeHTTP", func() error { return service.ServeHTTP(conf.HTTPBind, vpnDialer) })
 	}
 
 	if conf.ShadowsocksURL != "" {
-		go service.ServeShadowsocks(vpnDialer, conf.ShadowsocksURL)
+		startService("ServeShadowsocks", func() error { return service.ServeShadowsocks(vpnDialer, conf.ShadowsocksURL) })
 	}
 
 	for _, portForwarding := range conf.PortForwardingList {
 		switch portForwarding.NetworkType {
 		case "tcp":
-			go service.ServeTCPForwarding(vpnDialer.Dial, portForwarding.BindAddress, portForwarding.RemoteAddress)
+			startService("ServeTCPForwarding", func() error {
+				return service.ServeTCPForwarding(vpnDialer.Dial, portForwarding.BindAddress, portForwarding.RemoteAddress)
+			})
 		case "udp":
-			go service.ServeUDPForwarding(vpnStack, portForwarding.BindAddress, portForwarding.RemoteAddress)
+			startService("ServeUDPForwarding", func() error {
+				return service.ServeUDPForwarding(vpnStack, portForwarding.BindAddress, portForwarding.RemoteAddress)
+			})
 		default:
 			log.Printf("Port forwarding: unknown network type %s. Aborting", portForwarding.NetworkType)
 		}
@@ -428,22 +473,18 @@ func main() {
 		}
 	}
 
-	if runtime.GOOS == "windows" {
-		done := make(chan os.Signal, 1)
-		signal.Notify(done, syscall.SIGINT)
-		winquit.SimulateSigTermOnQuit(done)
-		<-done
-	} else {
-		quit := make(chan os.Signal, 1)
-		signal.Notify(quit, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-		<-quit
+	var sessionFailure <-chan error
+	if c, ok := vpnClient.(interface{ SessionFailure() <-chan error }); ok {
+		sessionFailure = c.SessionFailure()
 	}
-	log.Println("Shutdown ZJU-Connect ......")
-	if errs := hook_func.ExecTerminalFunc(context.Background()); errs != nil {
-		for _, err := range errs {
-			log.Printf("Shutdown ZJU-Connect failed: %s", err)
-		}
-	} else {
-		log.Println("Shutdown ZJU-Connect success, Bye~")
+	var serviceErr error
+	select {
+	case <-quit:
+	case serviceErr = <-sessionFailure:
+		log.Printf("VPN session ended: %v", serviceErr)
+	case serviceErr = <-serviceFailed:
+		log.Printf("Configured service failed: %v", serviceErr)
 	}
+
+	return serviceErr
 }
