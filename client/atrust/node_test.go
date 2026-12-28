@@ -1,6 +1,12 @@
 package atrust
 
 import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 	"time"
@@ -129,5 +135,54 @@ func TestSelectBestNodesOmitsGroupWhenNoNodeReachable(t *testing.T) {
 
 	if _, ok := got["group"]; ok {
 		t.Fatalf("selected unreachable node %q", got["group"])
+	}
+}
+
+func TestBestReachableNodeUsesProbedEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{"direct", nodePingResult},
+		{"prefixed", "\x05\x85" + nodePingResult},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testBestReachableNode(t, tc.reply) })
+	}
+}
+
+func testBestReachableNode(t *testing.T, reply string) {
+	t.Helper()
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	const endpoint = "[::1]:441"
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != endpoint {
+			return nil, fmt.Errorf("unexpected probe address %s", addr)
+		}
+		raw, peer := net.Pipe()
+		go func() {
+			defer peer.Close()
+			conn := tls.Server(peer, server.TLS)
+			if conn.Handshake() != nil {
+				return
+			}
+			var req [3]byte
+			if _, err := io.ReadFull(conn, req[:]); err == nil && req == [3]byte{5, 1, 0x85} {
+				_, _ = conn.Write([]byte(reply))
+			}
+		}()
+		return raw, nil
+	}
+	nodes := getBestReachableNodes(context.Background(), map[string][]string{"group": {"no-port", "invalid:bad", endpoint}}, dial, nil)
+	if nodes["group"] != endpoint {
+		t.Fatalf("node selection = %v, want %s", nodes, endpoint)
+	}
+}
+
+func TestNodeServiceHealthRequiresApplicationResponse(t *testing.T) {
+	ordinaryHTTPS := httptest.NewTLSServer(nil)
+	defer ordinaryHTTPS.Close()
+	if nodeServiceHealthy(context.Background(), ordinaryHTTPS.Listener.Addr().String(), (&net.Dialer{}).DialContext, nil) {
+		t.Fatal("ordinary TLS endpoint was accepted as a tunnel node")
 	}
 }

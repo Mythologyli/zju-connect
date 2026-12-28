@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -216,13 +217,19 @@ func randHex(n int) string {
 	return strings.ToUpper(hex.EncodeToString(b)[:n])
 }
 
-func GetAuthInfoList(serverAddress string, serverPort int, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (authInfo []auth.AuthInfo, err error) {
-	var serverHost string
-	if serverPort == 443 {
-		serverHost = serverAddress
-	} else {
-		serverHost = fmt.Sprintf("%s:%d", serverAddress, serverPort)
+func controllerHost(address string, port int) string {
+	host := strings.TrimSuffix(strings.TrimPrefix(address, "["), "]")
+	if port == 443 {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
 	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func GetAuthInfoList(serverAddress string, serverPort int, bindInterface string, autoDetectInterface bool, localDNSServer, debugTLSLogFile string) (authInfo []auth.AuthInfo, err error) {
+	serverHost := controllerHost(serverAddress, serverPort)
 	dialer, err := newUnderlayDialer(bindInterface, autoDetectInterface, localDNSServer)
 	if err != nil {
 		return nil, err
@@ -266,7 +273,6 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 			return err
 		}
 	}
-	log.DebugPrintf("Given auth data: %+v", clientAuthData)
 
 	if clientAuthData.DeviceID == "" {
 		clientAuthData.DeviceID = strings.ToLower(randHex(32))
@@ -275,12 +281,7 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 		clientAuthData.MACAddresses = []string{randMACAddress()}
 	}
 
-	var serverHost string
-	if serverPort == 443 {
-		serverHost = serverAddress
-	} else {
-		serverHost = fmt.Sprintf("%s:%d", serverAddress, serverPort)
-	}
+	serverHost := controllerHost(serverAddress, serverPort)
 	dialer, err := newUnderlayDialer(bindInterface, autoDetectInterface, localDNSServer)
 	if err != nil {
 		return err
@@ -350,7 +351,6 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 			return nil, err
 		}
 	}
-	log.DebugPrintf("Given auth data: %+v", clientAuthData)
 	if clientAuthData.DeviceID == "" && c.DeviceID != "" {
 		clientAuthData.DeviceID = c.DeviceID
 	}
@@ -358,21 +358,17 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		clientAuthData.MACAddresses = c.MACAddresses
 	}
 
-	var authServerHost string
-	if options.ServerPort == 443 {
-		authServerHost = options.ServerAddress
-	} else {
-		authServerHost = fmt.Sprintf("%s:%d", options.ServerAddress, options.ServerPort)
-	}
+	authServerHost := controllerHost(options.ServerAddress, options.ServerPort)
 	sess := auth.NewSessionContext(setupCtx, authServerHost, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
-	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
+	serverVersionInfo, err := resolveServerVersionInfo(cachedManifestForHost(clientAuthData, authServerHost), serverVersionInfo, manifestErr)
 	if err != nil {
 		return nil, err
 	}
 	if manifestErr != nil {
 		log.Printf("Failed to refresh aTrust server manifest, using cached version: %v", manifestErr)
 	}
+	clientAuthData.ServerVersionHost = authServerHost
 	clientAuthData.ServerVersionInfo = serverVersionInfo
 	parsedServerVersion, err := auth.ParseServerVersionInfo(serverVersionInfo)
 	if err != nil {
@@ -443,8 +439,6 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		return nil, err
 	}
 
-	log.DebugPrintf("SID: %s, DeviceID: %s, ConnectionID: %s, SignKey: %s", c.SID, c.DeviceID, c.ConnectionID, c.SignKey)
-
 	c.BestNodes = getBestNodes(setupCtx, c.NodeGroups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
 	if err := setupCtx.Err(); err != nil {
 		return nil, err
@@ -488,6 +482,25 @@ func newUnderlayDialer(bindInterface string, autoDetectInterface bool, localDNSS
 		AutoDetect:     autoDetectInterface,
 		LocalDNSServer: localDNSServer,
 	})
+}
+
+func cachedManifestForHost(data auth.ClientAuthData, host string) []byte {
+	if data.ServerVersionHost != "" {
+		if strings.EqualFold(data.ServerVersionHost, host) {
+			return data.ServerVersionInfo
+		}
+		return nil
+	}
+	// Older snapshots recorded the controller host only in their cookies.
+	if len(data.Cookies) == 0 {
+		return nil
+	}
+	for _, cookie := range data.Cookies {
+		if !strings.EqualFold(cookie.Host, host) {
+			return nil
+		}
+	}
+	return data.ServerVersionInfo
 }
 
 func resolveServerVersionInfo(cached, fetched []byte, fetchErr error) ([]byte, error) {

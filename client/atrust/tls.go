@@ -10,31 +10,24 @@ import (
 	"github.com/mythologyli/zju-connect/client"
 )
 
-func tlsConfig(config *tls.Config, keyLogWriter io.Writer) *tls.Config {
-	if config == nil {
-		config = &tls.Config{}
-	} else {
-		config = config.Clone()
-	}
-	if keyLogWriter != nil {
-		config.KeyLogWriter = keyLogWriter
-	}
-	return config
-}
-
 // tunnelTLSConfig mirrors the official client's standard TLS transport.
 func tunnelTLSConfig(keyLogWriter io.Writer) *tls.Config {
-	return tlsConfig(&tls.Config{
+	return &tls.Config{
 		InsecureSkipVerify:     true,
+		KeyLogWriter:           keyLogWriter,
 		SessionTicketsDisabled: true,
-	}, keyLogWriter)
+	}
 }
 
 func dialTLSContext(ctx context.Context, dialer client.UnderlayDialer, network, address string, config *tls.Config) (*tls.Conn, error) {
 	if dialer == nil {
 		return nil, errors.New("underlay dialer is required")
 	}
-	rawConn, err := dialer.DialContext(ctx, network, address)
+	return dialTLSWith(ctx, dialer.DialContext, network, address, config)
+}
+
+func dialTLSWith(ctx context.Context, dial client.DialContextFunc, network, address string, config *tls.Config) (*tls.Conn, error) {
+	rawConn, err := dial(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
