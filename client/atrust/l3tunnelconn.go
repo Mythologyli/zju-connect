@@ -661,12 +661,11 @@ func (c *l3TunnelConn) handleAuthResp(status byte, payload []byte) {
 		return
 	}
 	if status != 0 {
-		if status == authImmediateRetryStatus {
-			c.scheduleAuthRetry(authID, 0)
-			return
-		}
-		if isRetryableAuthResponse(status, resp) {
-			c.scheduleAuthRetry(authID, defaultAuthRetryWait)
+		if status == authImmediateRetryStatus || isRetryableAuthResponse(status, resp) {
+			if delay, ok := c.conntrackMgr.retryAuth(authID, status, resp.Code); ok {
+				log.DebugPrintf("l3-tunnel auth retry scheduled authID=%d delay=%s", authID, delay)
+				c.notifyAuth()
+			}
 			return
 		}
 		c.completeAuthentication(authID, "", fmt.Errorf("auth status %d: %s", status, resp.Message))
@@ -678,15 +677,8 @@ func (c *l3TunnelConn) handleAuthResp(status byte, payload []byte) {
 	c.completeAuthentication(authID, token, nil)
 }
 
-func isRetryableAuthResponse(status byte, resp authResponseIP) bool {
+func isRetryableAuthResponse(status byte, _ authResponseIP) bool {
 	return status >= authRetryStatusMin && status <= authRetryStatusMax
-}
-
-func (c *l3TunnelConn) scheduleAuthRetry(authID uint64, delay time.Duration) {
-	if c.conntrackMgr.retryAuth(authID, delay) {
-		log.DebugPrintf("l3-tunnel auth retry scheduled authID=%d delay=%s", authID, delay)
-		c.notifyAuth()
-	}
 }
 
 func (c *l3TunnelConn) hasRegionalAddress(family int) bool {

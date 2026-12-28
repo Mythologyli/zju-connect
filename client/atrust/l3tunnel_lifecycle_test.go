@@ -1535,7 +1535,7 @@ func TestAuthServerRetriesDoNotConsumeTimeoutBudget(t *testing.T) {
 			t.Fatalf("server retry %d jobs = %v, want conntrack", attempt, jobs)
 		}
 		manager.markAuthSent(ct.authID, now.Add(defaultAuthTimeout))
-		if !manager.retryAuth(ct.authID, 0) {
+		if _, ok := manager.retryAuth(ct.authID, authImmediateRetryStatus, 0); !ok {
 			t.Fatalf("server retry %d exhausted timeout budget", attempt)
 		}
 	}
@@ -1623,7 +1623,7 @@ func TestAuthServerRetryPreservesConsumedTimeoutBudget(t *testing.T) {
 	}
 	jobs, _ = manager.nextAuthBatch(defaultAuthBatchSize)
 	manager.markAuthSent(jobs[0].conntrack.authID, now.Add(defaultAuthTimeout))
-	if !manager.retryAuth(ct.authID, 0) {
+	if _, ok := manager.retryAuth(ct.authID, authImmediateRetryStatus, 0); !ok {
 		t.Fatal("server retry was rejected")
 	}
 	if ct.authTimeouts != 1 {

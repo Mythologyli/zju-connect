@@ -411,22 +411,30 @@ func (m *conntrackMgr) expireAuth(now time.Time, err error) int {
 	return expired
 }
 
-func (m *conntrackMgr) retryAuth(authID uint64, delay time.Duration) bool {
+func (m *conntrackMgr) retryAuth(authID uint64, status byte, code int64) (time.Duration, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ct := m.byID[authID]
 	if ct == nil {
-		return false
+		return 0, false
 	}
 	select {
 	case <-ct.authCh:
-		return false
+		return 0, false
 	default:
+	}
+	delay := defaultAuthRetryWait
+	if status == authImmediateRetryStatus {
+		delay = 0
+	} else if status == 0x86 && code == 10000008 && ct.authMeta.proto == int(zctcpip.UDP) && ct.authRetryAt.IsZero() {
+		// On a fresh session a concurrent UDP authorization may be deferred.
+		// Retry once sooner, then retain the normal busy backoff for this flow.
+		delay = time.Second
 	}
 	ct.authStarted = 0
 	ct.authDeadline = time.Time{}
 	ct.authRetryAt = m.now().Add(delay)
-	return true
+	return delay, true
 }
 
 func (m *conntrackMgr) remove(key string) {

@@ -114,7 +114,7 @@ func TestSuccessfulLastAuthAttemptCancelsDeadline(t *testing.T) {
 		m.markAuthSent(ct.authID, now.Add(defaultAuthTimeout))
 		if attempt == defaultAuthMaxAttempts {
 			m.markAuth(ct.authID, "token", nil)
-			if m.retryAuth(ct.authID, 0) {
+			if _, ok := m.retryAuth(ct.authID, authImmediateRetryStatus, 0); ok {
 				t.Fatal("late retry response re-opened a completed flow")
 			}
 		}
