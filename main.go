@@ -226,6 +226,10 @@ func runClient(services *sync.WaitGroup) error {
 
 	log.Printf("VPN client started")
 
+	var initialPolicy *client.ResourceSnapshot
+	if source, ok := vpnClient.(resourceSource); ok {
+		initialPolicy = source.CurrentResourceSnapshot()
+	}
 	ipResources, err := vpnClient.IPResources()
 	if err != nil && !conf.DisableServerConfig {
 		log.Println("No IP resources")
@@ -246,6 +250,10 @@ func runClient(services *sync.WaitGroup) error {
 		log.Println("No DNS resource")
 	}
 
+	if initialPolicy != nil {
+		ipResources, ipSet = initialPolicy.IPResources, initialPolicy.IPSet
+		domainResources, dnsResource = initialPolicy.DomainResources, initialPolicy.DNSResource
+	}
 	if conf.Protocol == "easyconnect" {
 		if !conf.DisableZJUConfig {
 			if domainResources == nil {
@@ -306,6 +314,8 @@ func runClient(services *sync.WaitGroup) error {
 	}
 	defer signal.Stop(quit)
 	var vpnStack stack.Stack
+	installedRoutes := make(map[string]bool)
+	var policyRoutes routeEditor
 	if conf.TCPTunnelMode {
 		vpnStack, err = tcptunnel.NewStack(vpnClient)
 		if err != nil {
@@ -320,17 +330,31 @@ func runClient(services *sync.WaitGroup) error {
 		if conf.AddRoute && ipSet != nil {
 			for _, prefix := range ipSet.Prefixes() {
 				log.Printf("Add route to %s", prefix.String())
-				_ = vpnTUNStack.AddRoute(prefix.String())
+				if conf.FakeIP && prefix.String() == "198.18.0.0/16" {
+					continue
+				}
+				if err := vpnTUNStack.AddRoute(prefix.String()); err == nil {
+					installedRoutes[prefix.String()] = true
+				} else {
+					log.Printf("Add resource route %s: %v", prefix, err)
+				}
 			}
 		} else if !conf.AddRoute && !conf.DisableZJUConfig && conf.Protocol == "easyconnect" {
 			log.Println("Add route to 10.0.0.0/8")
-			_ = vpnTUNStack.AddRoute("10.0.0.0/8")
+			if err := vpnTUNStack.AddRoute("10.0.0.0/8"); err != nil {
+				log.Printf("Add default ZJU route: %v", err)
+			}
 		}
 
 		if conf.FakeIP {
-			_ = vpnTUNStack.AddRoute("198.18.0.0/16")
+			if err := vpnTUNStack.AddRoute("198.18.0.0/16"); err != nil {
+				log.Printf("Add Fake IP route: %v", err)
+			}
 		}
 
+		if editor, ok := any(vpnTUNStack).(routeEditor); ok && conf.AddRoute {
+			policyRoutes = editor
+		}
 		vpnStack = vpnTUNStack
 	} else {
 		vpnStack, err = gvisor.NewStack(vpnClient)
@@ -339,28 +363,20 @@ func runClient(services *sync.WaitGroup) error {
 		}
 	}
 
-	useRemoteDNS := !conf.DisableRemoteDNS
-	remoteDNSServer := conf.RemoteDNSServer
 	policyDNSServers, _ := vpnClient.DNSServers()
-	if useRemoteDNS && remoteDNSServer == "auto" {
-		remoteDNSServer, err = vpnClient.DNSServer()
-		if err != nil {
-			useRemoteDNS = false
-			remoteDNSServer = "10.10.0.21"
-			log.Println("No DNS server provided by server. Disable remote DNS")
-		} else {
-			log.Printf("Use DNS server %s provided by server", remoteDNSServer)
+	if initialPolicy != nil {
+		policyDNSServers = initialPolicy.DNSServers
+	} else if len(policyDNSServers) == 0 && !conf.DisableRemoteDNS && conf.RemoteDNSServer == "auto" {
+		if server, err := vpnClient.DNSServer(); err == nil {
+			policyDNSServers = []string{server}
 		}
 	}
-	secondaryDNSServer := conf.SecondaryDNSServer
-	if secondaryDNSServer == "auto" {
-		secondaryDNSServer = "114.114.114.114"
-		if len(policyDNSServers) > 1 {
-			secondaryDNSServer = policyDNSServers[1]
-			log.Printf("Use secondary DNS server %s provided by server", secondaryDNSServer)
-		}
+	remoteDNSServer, secondaryDNSServer, useRemoteDNS, secondaryViaVPN := policyDNS(conf.RemoteDNSServer, conf.SecondaryDNSServer, !conf.DisableRemoteDNS, policyDNSServers)
+	if useRemoteDNS {
+		log.Printf("Use remote DNS server %s", remoteDNSServer)
+	} else if !conf.DisableRemoteDNS {
+		log.Println("No valid DNS server provided by server. Disable remote DNS")
 	}
-
 	vpnResolver := resolve.NewResolver(
 		vpnStack,
 		remoteDNSServer,
@@ -370,6 +386,9 @@ func runClient(services *sync.WaitGroup) error {
 		dnsResource,
 		useRemoteDNS,
 	)
+	if secondaryViaVPN {
+		vpnResolver.SetUpstreams(remoteDNSServer, secondaryDNSServer, useRemoteDNS, true)
+	}
 	hook_func.RegisterTerminalFunc("CloseResolver", func(ctx context.Context) error {
 		vpnResolver.Close()
 		return nil
@@ -398,6 +417,21 @@ func runClient(services *sync.WaitGroup) error {
 
 	vpnDialer := dial.NewDialer(vpnStack, vpnResolver, ipResources, conf.ProxyAll, conf.DialDirectProxy)
 
+	if source, ok := vpnClient.(resourceSource); ok {
+		applied := initialPolicy
+		watchResourceChanges(source, func(next *client.ResourceSnapshot) bool {
+			if next != applied {
+				vpnDialer.UpdateIPResources(next.IPResources)
+				if target, ok := vpnStack.(interface{ UpdateIPResources([]client.IPResource) }); ok {
+					target.UpdateIPResources(next.IPResources)
+				}
+				primary, secondary, usePrimary, policySecondary := policyDNS(conf.RemoteDNSServer, conf.SecondaryDNSServer, !conf.DisableRemoteDNS, next.DNSServers)
+				vpnResolver.UpdatePolicy(next, primary, secondary, usePrimary, policySecondary)
+				applied = next
+			}
+			return policyRoutes == nil || reconcileResourceRoutes(policyRoutes, installedRoutes, next.IPSet, conf.FakeIP)
+		})
+	}
 	serviceFailed := make(chan error, 1)
 	startService := func(name string, run func() error) {
 		services.Add(1)
