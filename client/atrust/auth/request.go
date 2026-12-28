@@ -325,65 +325,6 @@ func readOKResponse(resp *http.Response) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-func (s *Session) reportEnv() error {
-	log.Println("Perform POST /controller/v1/public/reportEnv")
-
-	u := s.baseURL + "/controller/v1/public/reportEnv"
-
-	if s.ticket == "" {
-		return fmt.Errorf("ticket is empty")
-	}
-
-	payload := map[string]interface{}{
-		"ticket":   s.ticket,
-		"deviceId": s.deviceID,
-		"env": map[string]interface{}{
-			"endpoint": map[string]interface{}{
-				"device_id": s.deviceID,
-				"device": map[string]interface{}{
-					"type": "browser",
-				},
-				"mac_addresses": s.macAddresses,
-			},
-		},
-	}
-	body, _ := json.Marshal(payload)
-	log.DebugPrintf("Sending report env: %s", string(body))
-	req, _ := http.NewRequest("POST", u+"?"+WithSharedParams(nil).Encode(), bytes.NewReader(body))
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("Content-Type", "application/json;charset=utf-8")
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-	req.Header.Set("X-Request-Sig", sangforHMAC(s.signKey, append([]byte("/controller/v1/public/reportEnv?"+WithSharedParams(nil).Encode()), body...)))
-
-	resp, err := s.request(req)
-	if err != nil {
-		return err
-	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ = io.ReadAll(resp.Body)
-	log.DebugPrintf("Received report env: %s", string(body))
-
-	var re struct {
-		Code int `json:"code"`
-	}
-
-	err = json.Unmarshal(body, &re)
-	if err != nil {
-		return err
-	}
-	log.DebugPrintf("Parsed report env: %+v", re)
-
-	if re.Code != 0 {
-		log.Printf("reportEnv failed with code %d: %s", re.Code, string(body))
-		return fmt.Errorf("reportEnv failed with code %d", re.Code)
-	}
-
-	return nil
-}
-
 type smsMode uint8
 
 const (

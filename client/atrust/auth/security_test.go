@@ -279,3 +279,30 @@ func TestSessionResourceErrorDoesNotRotateCookies(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicEnvironmentResponse(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		ok     bool
+	}{
+		{200, `{"code":0}`, true}, {200, `{"code":43,"message":"sensitive"}`, false}, {200, `{}`, false}, {403, `{}`, false},
+	} {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/controller/v1/public/reportEnv" || r.Method != "POST" || r.Header.Get("X-Request-Sig") == "" {
+				t.Error("invalid environment request")
+			}
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		s := newTLSTestSession(server)
+		s.ticket = "local-test"
+		s.deviceID = "device"
+		s.signKey = []byte("unit-test")
+		err := s.reportEnv()
+		server.Close()
+		if (err == nil) != tc.ok || err != nil && strings.Contains(err.Error(), "sensitive") {
+			t.Errorf("status %d: %v", tc.status, err)
+		}
+	}
+}
