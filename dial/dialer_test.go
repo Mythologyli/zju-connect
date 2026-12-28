@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 
@@ -11,6 +12,76 @@ import (
 	"github.com/mythologyli/zju-connect/internal/zcdns"
 	"github.com/mythologyli/zju-connect/resolve"
 )
+
+func TestFailedDNSPreservesDomainRouting(t *testing.T) {
+	const host = "localhost"
+	allowed := client.DomainResource{Protocol: "udp", PortMin: 53, PortMax: 53, MatchFullHost: true, AppID: "dns"}
+	excluded := allowed
+	excluded.Policy = &client.ApplicationDomainPolicy{Pattern: host}
+	excluded.ExcludedBy, excluded.ExclusionExact = host, true
+	otherPort := allowed
+	otherPort.PortMin, otherPort.PortMax = 54, 54
+	otherProtocol := allowed
+	otherProtocol.Protocol = "tcp"
+	for _, empty := range []bool{false, true} {
+		mode := "error"
+		var static map[string][]net.IP
+		if empty {
+			mode = "empty"
+			static = map[string][]net.IP{host: {nil}}
+		}
+		for _, tc := range []struct {
+			name                  string
+			rules                 []client.DomainResource
+			force, direct, denied bool
+		}{
+			{name: "matched", rules: []client.DomainResource{allowed}},
+			{name: "forced", force: true},
+			{name: "unmatched", direct: true},
+			{name: "other-port", rules: []client.DomainResource{otherPort}, direct: true},
+			{name: "other-protocol", rules: []client.DomainResource{otherProtocol}, direct: true},
+			{name: "excluded", rules: []client.DomainResource{excluded}, direct: true},
+			{name: "excluded-forced", rules: []client.DomainResource{excluded}, force: true, denied: true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				domains := client.DomainResources{}
+				if len(tc.rules) != 0 {
+					domains[host] = tc.rules
+				}
+				// Close the coordinator to return a deterministic lookup error.
+				// A static empty answer takes the earlier path without any I/O.
+				r := resolve.NewResolver(nil, "192.0.2.1", "192.0.2.1", 60, domains, static, true)
+				r.Close()
+				d := NewDialer(&capturingStack{}, r, nil, tc.force, "")
+				conn, err := d.Dial(t.Context(), "udp", host+":53")
+				if conn != nil {
+					defer conn.Close()
+				}
+				if tc.direct {
+					if err != nil || conn == nil || !conn.RemoteAddr().(*net.UDPAddr).IP.IsLoopback() {
+						t.Fatalf("ordinary direct dial failed: %v", err)
+					}
+					return
+				}
+				if conn != nil || err == nil {
+					t.Fatal("unexpected direct connection after VPN lookup failed")
+				}
+				if tc.denied {
+					if !errors.Is(err, ErrACLDenied) {
+						t.Fatal(err)
+					}
+				} else if empty {
+					var dnsErr *net.DNSError
+					if !errors.As(err, &dnsErr) || dnsErr.Name != host {
+						t.Fatal(err)
+					}
+				} else if !errors.Is(err, net.ErrClosed) {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
 
 func TestMatchesIPResourcePreservesRangePortAndProtocolRules(t *testing.T) {
 	resources := []client.IPResource{{
@@ -51,7 +122,7 @@ func TestDialIPPortSelectsMatchingDomainResource(t *testing.T) {
 	ctx := context.WithValue(context.Background(), resolve.ContextKeyDomainResource, resources)
 	dialer := &Dialer{stack: &capturingStack{}, resourceIndex: ipresource.New(nil)}
 
-	_, err := dialer.DialIPPort(ctx, "tcp", "121.194.4.13:443")
+	_, err := dialer.DialIPPort(ctx, "tcp", "[2001:db8::1]:443")
 	if err != nil {
 		t.Fatalf("DialIPPort() error = %v", err)
 	}
@@ -68,7 +139,7 @@ func TestDialIPPortPrefersTCPTunnelResourceOverOverlappingL3Resource(t *testing.
 	ctx := context.WithValue(context.Background(), resolve.ContextKeyDomainResource, resources)
 	dialer := &Dialer{stack: &capturingStack{}, resourceIndex: ipresource.New(nil)}
 
-	if _, err := dialer.DialIPPort(ctx, "tcp", "121.194.4.13:443"); err != nil {
+	if _, err := dialer.DialIPPort(ctx, "tcp", "[2001:db8::1]:443"); err != nil {
 		t.Fatalf("DialIPPort() error = %v", err)
 	}
 	if got := dialer.stack.(*capturingStack).domainResource.AppID; got != "tcp" {
@@ -111,4 +182,30 @@ func (s *capturingStack) DialTCP(ctx context.Context, _ *net.TCPAddr) (net.Conn,
 }
 func (s *capturingStack) DialUDP(context.Context, *net.UDPAddr) (net.Conn, error) {
 	return nil, nil
+}
+
+func TestExcludedDomainDoesNotFallBackToMatchingIP(t *testing.T) {
+	target := net.ParseIP("127.0.0.1")
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addr := ln.Addr().(*net.TCPAddr)
+	ipRules := []client.IPResource{{IPMin: target, IPMax: target, Protocol: "tcp", PortMin: 1, PortMax: 65535, AppID: "ip-app"}}
+	excluded := client.DomainResource{Policy: &client.ApplicationDomainPolicy{Pattern: "*.example"}, ExcludedBy: "blocked.example", ExclusionExact: true, Protocol: "tcp", PortMin: 1, PortMax: 65535, AppID: "domain-app"}
+	ctx := context.WithValue(context.Background(), resolve.ContextKeyDomainResource, []client.DomainResource{excluded})
+	d := NewDialer(&capturingStack{}, nil, ipRules, true, "")
+	if _, err := d.DialIPPort(ctx, "tcp", addr.String()); err != ErrACLDenied {
+		t.Fatalf("forced VPN result: %v", err)
+	}
+	d.alwaysUseVPN = false
+	conn, err := d.DialIPPort(ctx, "tcp", addr.String())
+	if err != nil || conn == nil {
+		t.Fatalf("direct result: %v %v", conn, err)
+	}
+	conn.Close()
+	if got := d.stack.(*capturingStack).ipResource.AppID; got != "" {
+		t.Fatalf("excluded host selected %q", got)
+	}
 }
