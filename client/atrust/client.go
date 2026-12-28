@@ -64,10 +64,11 @@ type Client struct {
 	ConnectionID string
 	SignKey      string
 
-	sessionMu      sync.RWMutex
-	sessionErr     error
-	refreshDone    chan struct{}
-	sessionFailure chan error
+	tcpSessionRevision uint64
+	sessionMu          sync.RWMutex
+	sessionErr         error
+	refreshDone        chan struct{}
+	sessionFailure     chan error
 
 	resourceApplyMu  sync.Mutex
 	resourceSnapshot *client.ResourceSnapshot

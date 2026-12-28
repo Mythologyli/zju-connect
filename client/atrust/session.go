@@ -22,8 +22,13 @@ func (c *Client) sessionSID() (string, error) {
 
 func (c *Client) setSessionSID(sid string, err error) {
 	c.sessionMu.Lock()
+	changed := c.SID != sid || err != nil
+	if changed {
+		c.tcpSessionRevision++
+	}
 	c.SID, c.sessionErr = sid, err
 	c.sessionMu.Unlock()
+
 }
 
 // The monitor owns the control session. A poll cannot commit a late logout

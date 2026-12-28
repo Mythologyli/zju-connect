@@ -219,19 +219,35 @@ func newL3TunnelConn(ctx context.Context, dialTLS func(context.Context, string, 
 }
 
 func (c *l3TunnelConn) withContextDeadline(ctx context.Context, operation func() error) error {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return operation()
-	}
-	if err := c.tlsConn.SetDeadline(deadline); err != nil {
+	deadline, _ := ctx.Deadline()
+	return withHandshakeDeadline(ctx, c.tlsConn, deadline, operation)
+}
+
+func withHandshakeDeadline(ctx context.Context, conn net.Conn, deadline time.Time, operation func() error) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	operationErr := operation()
-	clearErr := c.tlsConn.SetDeadline(time.Time{})
-	if operationErr != nil {
-		return operationErr
+	if !deadline.IsZero() {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return err
+		}
 	}
-	return clearErr
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		close(done)
+	})
+	err := operation()
+	if !stop() {
+		<-done
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		return err
+	}
+	return conn.SetDeadline(time.Time{})
 }
 
 func (c *l3TunnelConn) Close() error {

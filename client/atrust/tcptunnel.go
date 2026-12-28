@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mythologyli/zju-connect/client"
@@ -26,14 +27,19 @@ import (
 )
 
 type tcpTunnelConn struct {
-	tlsConn net.Conn
-	reader  *bufio.Reader
-	readMu  sync.Mutex
-	writeMu sync.Mutex
-	readBuf []byte
-	reuse   bool
-	raw     bool
+	tlsConn        net.Conn
+	reader         *bufio.Reader
+	readMu         sync.Mutex
+	writeMu        sync.Mutex
+	frameRemaining int
+	reuse          bool
+	raw            bool
 
+	readFIN        bool
+	writeFIN       bool
+	closed         atomic.Bool
+	handleMu       sync.Mutex
+	stopOnClose    func() bool
 	closeWriteOnce sync.Once
 	closeWriteErr  error
 }
@@ -212,24 +218,16 @@ func waitForTCPConnect(ctx context.Context, conn net.Conn, reader *bufio.Reader)
 }
 
 func waitForTCPConnectReply(ctx context.Context, conn net.Conn, reader *bufio.Reader) (reuse bool, err error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-
-	cancelDone := make(chan struct{})
-	stopCancel := context.AfterFunc(ctx, func() {
-		defer close(cancelDone)
-		_ = conn.Close()
+	deadline, _ := ctx.Deadline()
+	err = withHandshakeDeadline(ctx, conn, deadline, func() error {
+		var readErr error
+		reuse, readErr = readTCPConnectReply(reader)
+		return readErr
 	})
-	defer func() {
-		if !stopCancel() {
-			<-cancelDone
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			err = ctxErr
-		}
-	}()
+	return reuse, err
+}
 
+func readTCPConnectReply(reader *bufio.Reader) (bool, error) {
 	serverHello := make([]byte, 2)
 	if _, err := io.ReadFull(reader, serverHello); err != nil {
 		return false, fmt.Errorf("failed to read tcp tunnel server hello: %w", err)
@@ -253,7 +251,7 @@ func waitForTCPConnectReply(ctx context.Context, conn net.Conn, reader *bufio.Re
 		return false, fmt.Errorf("failed to read tcp tunnel protocol response: %w", err)
 	}
 	log.DebugPrint("Received protocol response:")
-	log.DebugDumpHex([]byte(response))
+
 	if err := parseTCPTunnelAuthResponse(response); err != nil {
 		return false, err
 	}
@@ -290,9 +288,15 @@ func waitForTCPConnectReply(ctx context.Context, conn net.Conn, reader *bufio.Re
 	}
 }
 
-func (c *tcpTunnelConn) Read(b []byte) (int, error) {
+func (c *tcpTunnelConn) Read(b []byte) (out int, readErr error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if c.readFIN {
+		return 0, io.EOF
+	}
 
 	if len(b) == 0 {
 		return 0, nil
@@ -308,54 +312,41 @@ func (c *tcpTunnelConn) Read(b []byte) (int, error) {
 		}
 		return n, err
 	}
-	if len(c.readBuf) > 0 {
-		n := copy(b, c.readBuf)
-		c.readBuf = c.readBuf[n:]
-		return n, nil
-	}
-
-	for {
-		var header [4]byte
-		if _, err := io.ReadFull(c.reader, header[:]); err != nil {
-			log.DebugPrintf("TCP tunnel read ended: %v", err)
+	for c.frameRemaining == 0 {
+		header, err := c.reader.Peek(4)
+		if err != nil {
+			if err == io.EOF && c.reader.Buffered() > 0 {
+				return 0, io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
-		switch {
-		case header[0] == 0x01 && header[1] == 0x00:
-			length := int(binary.BigEndian.Uint16(header[2:]))
-			if length == 0 {
-				continue
-			}
-			if length <= len(b) {
-				if _, err := io.ReadFull(c.reader, b[:length]); err != nil {
-					return 0, err
-				}
-				log.DebugPrintf("TCP tunnel received %d bytes", length)
-				log.DebugDumpHex(b[:length])
-				return length, nil
-			}
-
-			payload := make([]byte, length)
-			if _, err := io.ReadFull(c.reader, payload); err != nil {
-				return 0, err
-			}
-			log.DebugPrintf("TCP tunnel received %d bytes", length)
-			log.DebugDumpHex(payload)
-			n := copy(b, payload)
-			c.readBuf = payload[n:]
-			return n, nil
-		case header[0] == 0x01 && header[1] == 0x01:
-			log.DebugPrint("TCP tunnel closed by server")
-			return 0, io.EOF
-		default:
+		kind, flags := header[0], header[1]
+		length := int(binary.BigEndian.Uint16(header[2:]))
+		if kind != 0x01 || (flags != 0 && flags != 1) {
 			return 0, fmt.Errorf("unexpected TCP tunnel data frame header: % x", header)
 		}
+		_, _ = c.reader.Discard(4)
+		if flags == 1 {
+			c.readFIN = true
+
+			return 0, io.EOF
+		}
+		c.frameRemaining = length
 	}
+	n, err := c.reader.Read(b[:min(len(b), c.frameRemaining)])
+	c.frameRemaining -= n
+	if err == io.EOF && c.frameRemaining > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
-func (c *tcpTunnelConn) Write(b []byte) (int, error) {
+func (c *tcpTunnelConn) Write(b []byte) (out int, writeErr error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed.Load() || c.writeFIN {
+		return 0, net.ErrClosed
+	}
 
 	if len(b) == 0 {
 		return 0, nil
@@ -394,15 +385,37 @@ func (c *tcpTunnelConn) Write(b []byte) (int, error) {
 }
 
 func (c *tcpTunnelConn) Close() error {
-	writeErr := c.CloseWrite()
-	closeErr := c.tlsConn.Close()
-	if writeErr != nil {
-		return writeErr
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if c.closed.Swap(true) {
+		return nil
 	}
-	return closeErr
+	if c.stopOnClose != nil {
+		c.stopOnClose()
+	}
+	if !c.writeMu.TryLock() {
+		return c.tlsConn.Close()
+	}
+	if c.reuse && !c.writeFIN {
+		// A full Close must also finish when its peer stops reading.
+		_ = c.tlsConn.SetWriteDeadline(time.Now().Add(time.Second))
+	}
+	c.finishWrite()
+	c.writeMu.Unlock()
+	err := c.tlsConn.Close()
+	if c.closeWriteErr != nil {
+		return c.closeWriteErr
+	}
+	return err
 }
 
 func (c *tcpTunnelConn) CloseRead() error {
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+
 	if conn, ok := c.tlsConn.(interface{ CloseRead() error }); ok {
 		return conn.CloseRead()
 	}
@@ -410,9 +423,17 @@ func (c *tcpTunnelConn) CloseRead() error {
 }
 
 func (c *tcpTunnelConn) CloseWrite() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	c.finishWrite()
+	return c.closeWriteErr
+}
+func (c *tcpTunnelConn) finishWrite() {
 	c.closeWriteOnce.Do(func() {
-		c.writeMu.Lock()
-		defer c.writeMu.Unlock()
+		c.writeFIN = true
 		if c.reuse {
 			c.closeWriteErr = writeTCPTunnelHandshakeMessage(c.tlsConn, []byte{0x01, 0x01, 0x00, 0x00})
 			return
@@ -421,7 +442,6 @@ func (c *tcpTunnelConn) CloseWrite() error {
 			c.closeWriteErr = conn.CloseWrite()
 		}
 	})
-	return c.closeWriteErr
 }
 
 func (c *tcpTunnelConn) LocalAddr() net.Addr {
@@ -433,14 +453,29 @@ func (c *tcpTunnelConn) RemoteAddr() net.Addr {
 }
 
 func (c *tcpTunnelConn) SetDeadline(t time.Time) error {
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	return c.tlsConn.SetDeadline(t)
 }
 
 func (c *tcpTunnelConn) SetReadDeadline(t time.Time) error {
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	return c.tlsConn.SetReadDeadline(t)
 }
 
 func (c *tcpTunnelConn) SetWriteDeadline(t time.Time) error {
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	return c.tlsConn.SetWriteDeadline(t)
 }
 
@@ -487,29 +522,40 @@ func tcpTunnelRealDstHost(addr *net.TCPAddr, domain string, addrPretend bool) st
 	return addr.IP.String()
 }
 
-func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
-	sid, err := c.sessionSID()
-	if err != nil {
-		return nil, err
-	}
+func (c *Client) tcpResource(ctx context.Context, addr *net.TCPAddr) (string, string, string, bool, error) {
 	appID := ""
 	nodeGroupID := ""
 	domain := ""
 	addrPretend := true
 	ignoreTCPPrefL3 := resolve.IgnoreTCPPrefL3(ctx)
-	if resource, ok := ctx.Value(resolve.ContextKeyDomainResource).(client.DomainResource); ok {
+	resource, hasDomain := ctx.Value(resolve.ContextKeyDomainResource).(client.DomainResource)
+	domain, _ = ctx.Value(resolve.ContextKeyResolveHost).(string)
+	c.BestNodesRWMutex.RLock()
+	currentDomains, currentIPs := c.domainIndex, c.resourceIndex
+	c.BestNodesRWMutex.RUnlock()
+	// The caller may supply just a hostname or an unselected set of rules.
+	// Resolve the app from the live policy before falling back to its IP.
+	if currentDomains != nil && (domain != "" || hasDomain) {
+		_, rules, _ := currentDomains.Match(domain)
+		if client.DomainResourceExcluded(rules, "tcp", addr.Port) {
+			return "", "", "", false, client.ErrResourceNotFound
+		}
+		resource, hasDomain = client.MatchDomainResourceWhere(rules, "tcp", addr.Port, func(r client.DomainResource) bool { return !r.EnableTCPPrefL3 })
+		if !hasDomain {
+			resource, hasDomain = client.MatchDomainResource(rules, "tcp", addr.Port)
+		}
+	}
+	if hasDomain {
 		if resource.EnableTCPPrefL3 && !ignoreTCPPrefL3 {
-			return nil, fmt.Errorf("host:%s port:%d prefers L3 tunnel: %w", addr.IP, addr.Port, client.ErrResourceNotFound)
+			return "", "", "", false, fmt.Errorf("host:%s port:%d prefers L3 tunnel: %w", addr.IP, addr.Port, client.ErrResourceNotFound)
 		}
 		appID = resource.AppID
 		nodeGroupID = resource.NodeGroupID
-		if res := ctx.Value(resolve.ContextKeyResolveHost); res != nil {
-			domain = res.(string)
-		}
+
 		addrPretend = resource.AddrPretend
 	}
 	if appID == "" {
-		resource, ok := matchTCPIPResource(c.resourceIndex, addr, ignoreTCPPrefL3)
+		resource, ok := matchTCPIPResource(currentIPs, addr, ignoreTCPPrefL3)
 		if ok {
 			appID = resource.AppID
 			nodeGroupID = resource.NodeGroupID
@@ -517,26 +563,77 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 		}
 	}
 	if appID == "" {
-		return nil, fmt.Errorf("host:%s port:%d is not resource: %w", addr.IP, addr.Port, client.ErrResourceNotFound)
+		return "", "", "", false, fmt.Errorf("host:%s port:%d is not resource: %w", addr.IP, addr.Port, client.ErrResourceNotFound)
 	}
+	return appID, nodeGroupID, domain, addrPretend, nil
+}
 
+func (c *Client) tcpSession() (string, uint64, error) {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	return c.SID, c.tcpSessionRevision, c.sessionErr
+}
+
+type tcpTransportKey struct {
+	sessionRevision  uint64
+	sid, node, group string
+	revision         uint64
+}
+
+func (c *Client) validTCPTransport(key tcpTransportKey) bool {
+	if c.lifecycleCtx != nil && c.lifecycleCtx.Err() != nil {
+		return false
+	}
+	sid, sessionRevision, err := c.tcpSession()
+	if err != nil || sid != key.sid || sessionRevision != key.sessionRevision {
+		return false
+	}
+	c.BestNodesRWMutex.RLock()
+	defer c.BestNodesRWMutex.RUnlock()
+	node := c.BestNodes[key.group]
+	if node == "" {
+		node = c.BestNodes[c.MajorNodeGroup]
+	}
+	return node == key.node && key.revision == c.nodeRevision
+}
+func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
+	return c.dialTCP(ctx, addr, func(ctx context.Context, node string) (net.Conn, error) {
+		return dialTLSContext(ctx, c.underlayDialer, "tcp", node, tunnelTLSConfig(c.tlsKeyLogWriter))
+	})
+}
+func (c *Client) dialTCP(ctx context.Context, addr *net.TCPAddr, dial func(context.Context, string) (net.Conn, error)) (net.Conn, error) {
+	sid, sessionRevision, err := c.tcpSession()
+	if err != nil {
+		return nil, err
+	}
+	if c.lifecycleCtx != nil {
+		if c.lifecycleCtx.Err() != nil {
+			return nil, net.ErrClosed
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(c.lifecycleCtx, cancel)
+		defer stop()
+	}
+	appID, nodeGroupID, domain, addrPretend, err := c.tcpResource(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
 	c.BestNodesRWMutex.RLock()
 	nodeAddr := c.BestNodes[nodeGroupID]
 	if nodeAddr == "" {
 		nodeAddr = c.BestNodes[c.MajorNodeGroup]
 	}
+	revision := c.nodeRevision
 	c.BestNodesRWMutex.RUnlock()
 	if nodeAddr == "" {
 		return nil, fmt.Errorf("no available aTrust node for group %q", nodeGroupID)
 	}
-	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", nodeAddr, tunnelTLSConfig(c.tlsKeyLogWriter))
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to aTrust server: %w", err)
-	}
-	if err := conn.SetReadDeadline(tcpTunnelHandshakeDeadline(ctx, time.Now())); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("failed to set tcp tunnel handshake timeout: %w", err)
-	}
+	key := tcpTransportKey{sessionRevision: sessionRevision, sid: sid, node: nodeAddr, group: nodeGroupID, revision: revision}
+	realDstHost := tcpTunnelRealDstHost(addr, domain, addrPretend)
+	destAddr, destIP := tcpTunnelAuthDestinations(realDstHost, addr.Port, domain, addrPretend)
+
 	procName := "google-chrome-stable"
 	procPath := "/usr/bin/google-chrome-stable"
 	if addr.Port == 22 {
@@ -545,12 +642,8 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 	}
 	procHash := fmt.Sprintf("%X", sha256.Sum256([]byte(procPath)))
 
-	realDstHost := tcpTunnelRealDstHost(addr, domain, addrPretend)
-	destAddr, destIP := tcpTunnelAuthDestinations(realDstHost, addr.Port, domain, addrPretend)
-
 	signKeyBytes, err := hex.DecodeString(c.SignKey)
 	if err != nil {
-		_ = conn.Close()
 		return nil, fmt.Errorf("invalid sign key: %w", err)
 	}
 	authRequest := tcpTunnelAuthRequest{
@@ -577,14 +670,15 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 		SecurityEnv:      "normal",
 	}
 	authRequest.Env.Application.Runtime.ProcessTrusted = "TRUSTED"
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	msgBytes, err := marshalTCPTunnelAuthRequest(authRequest, signKeyBytes)
 	if err != nil {
-		_ = conn.Close()
 		return nil, err
 	}
 	lenBytes, err := encodeTCPTunnelAuthLength(len(msgBytes))
 	if err != nil {
-		_ = conn.Close()
 		return nil, err
 	}
 	initHeader := []byte{0x05, 0x01, 0x81, 0x53, 0x03}
@@ -592,32 +686,49 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 	initMsg = append(initMsg, msgBytes...)
 	destMsg, err := encodeTCPTunnelDestination(realDstHost, addr.Port, c.tcpTunnelZeroRTT)
 	if err != nil {
-		_ = conn.Close()
 		return nil, err
 	}
 
-	if err := writeTCPTunnelInitialMessages(conn, initMsg, destMsg); err != nil {
-		_ = conn.Close()
-		return nil, err
+	conn, err := dial(ctx, nodeAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to aTrust server: %w", err)
 	}
-	log.DebugDumpHex(initMsg)
-	log.DebugDumpHex(destMsg)
-
 	tunnelConn := &tcpTunnelConn{
 		tlsConn: conn,
 		reader:  bufio.NewReader(conn),
 		raw:     !c.tcpTunnelZeroRTT,
 	}
-	reuse, waitErr := waitForTCPConnectReply(ctx, conn, tunnelConn.reader)
-	clearDeadlineErr := conn.SetReadDeadline(time.Time{})
-	if waitErr != nil {
+	err = withHandshakeDeadline(ctx, conn, tcpTunnelHandshakeDeadline(ctx, time.Now()), func() error {
+		if !c.validTCPTransport(key) {
+			return net.ErrClosed
+		}
+		currentApp, currentGroup, currentDomain, currentPretend, err := c.tcpResource(ctx, addr)
+		if err != nil {
+			return err
+		}
+		if currentApp != appID || currentGroup != nodeGroupID || currentDomain != domain || currentPretend != addrPretend {
+			return client.ErrResourceNotFound
+		}
+		if err := writeTCPTunnelInitialMessages(conn, initMsg, destMsg); err != nil {
+			return err
+		}
+
+		log.DebugDumpHex(destMsg)
+		reuse, err := readTCPConnectReply(tunnelConn.reader)
+		tunnelConn.reuse = c.tcpTunnelZeroRTT && reuse
+		return err
+	})
+	if err != nil {
 		_ = conn.Close()
-		return nil, waitErr
+		return nil, err
 	}
-	if clearDeadlineErr != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("failed to clear tcp tunnel handshake timeout: %w", clearDeadlineErr)
+	if c.lifecycleCtx != nil {
+		tunnelConn.stopOnClose = context.AfterFunc(c.lifecycleCtx, func() { _ = conn.Close() })
+		if !c.validTCPTransport(key) {
+			tunnelConn.stopOnClose()
+			_ = conn.Close()
+			return nil, net.ErrClosed
+		}
 	}
-	tunnelConn.reuse = c.tcpTunnelZeroRTT && reuse
 	return tunnelConn, nil
 }
