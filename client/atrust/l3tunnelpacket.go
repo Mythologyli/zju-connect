@@ -1,9 +1,11 @@
 package atrust
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strings"
 
@@ -204,4 +206,132 @@ func logPacket(direction string, packet []byte) {
 		log.DebugPrintf("l3-tunnel %s ipver %d len=%d", direction, version, len(packet))
 	}
 	log.DebugDumpHex(packet)
+}
+
+func innerIPPacket(packet []byte) (packetMeta, []byte, error) {
+	if len(packet) == 0 {
+		return packetMeta{}, nil, io.ErrUnexpectedEOF
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		ip := zctcpip.IPv4Packet(packet)
+		if !ip.Valid() || ip.HeaderLen() < 20 {
+			return packetMeta{}, nil, fmt.Errorf("invalid IPv4 header")
+		}
+		return packetMeta{atype: 4, proto: int(ip.Protocol()), srcIP: ip.SourceIP(), dstIP: ip.DestinationIP()}, ip.Payload(), nil
+	case 6:
+		if len(packet) < 40 {
+			return packetMeta{}, nil, io.ErrUnexpectedEOF
+		}
+		size := 40 + int(binary.BigEndian.Uint16(packet[4:6]))
+		if size > len(packet) {
+			return packetMeta{}, nil, io.ErrUnexpectedEOF
+		}
+		return packetMeta{atype: 6, proto: int(packet[6]), srcIP: net.IP(packet[8:24]), dstIP: net.IP(packet[24:40])}, packet[40:size], nil
+	default:
+		return packetMeta{}, nil, fmt.Errorf("unknown IP version %d", packet[0]>>4)
+	}
+}
+
+// sendIPv4Fragments divides the authenticated inner datagram, preserving its
+// identification and transport checksum. Only copied IP options follow it
+// beyond the first fragment.
+func sendIPv4Fragments(packet zctcpip.IPv4Packet, mtu int, send func([]byte) error) error {
+	if len(packet) < 20 || packet[0]>>4 != 4 || int(packet.TotalLen()) != len(packet) {
+		return fmt.Errorf("invalid oversized IPv4 packet length %d", len(packet))
+	}
+	hlen := int(packet.HeaderLen())
+	if hlen < 20 || hlen > len(packet) || mtu-hlen < 8 {
+		return fmt.Errorf("invalid IPv4 fragment header length %d or MTU %d", hlen, mtu)
+	}
+	nextHeader := append([]byte(nil), packet[:hlen]...)
+	for pos := 20; pos < hlen; {
+		option := nextHeader[pos]
+		if option == 0 {
+			break
+		}
+		if option == 1 {
+			pos++
+			continue
+		}
+		if pos+2 > hlen {
+			return fmt.Errorf("truncated IPv4 option")
+		}
+		size := int(nextHeader[pos+1])
+		if size < 2 || pos+size > hlen {
+			return fmt.Errorf("invalid IPv4 option length %d", size)
+		}
+		if option&0x80 == 0 {
+			for i := pos; i < pos+size; i++ {
+				nextHeader[i] = 1
+			}
+		}
+		pos += size
+	}
+	initialFlags := binary.BigEndian.Uint16(packet[6:8])
+	baseOffset := int(initialFlags&0x1fff) * 8
+	body := packet[hlen:]
+	if baseOffset+len(body) > 65535-hlen {
+		return fmt.Errorf("IPv4 fragment exceeds datagram length")
+	}
+	step := (mtu - hlen) &^ 7
+	for offset := 0; offset < len(body); {
+		size := min(len(body)-offset, step)
+		part := zctcpip.IPv4Packet(make([]byte, hlen+size))
+		if offset == 0 {
+			copy(part, packet[:hlen])
+		} else {
+			copy(part, nextHeader)
+		}
+		copy(part[hlen:], body[offset:offset+size])
+		part.SetTotalLength(uint16(len(part)))
+		flags := uint16((baseOffset + offset) / 8)
+		if offset+size < len(body) || initialFlags&0x2000 != 0 {
+			flags |= 0x2000
+		}
+		binary.BigEndian.PutUint16(part[6:8], flags)
+		part.ResetChecksum()
+		if err := send(part); err != nil {
+			return err
+		}
+		offset += size
+	}
+	return nil
+}
+
+func sendIPv6Fragments(packet []byte, mtu int, send func([]byte) error) error {
+	meta, payload, err := innerIPPacket(packet)
+	if err != nil {
+		return err
+	}
+	if meta.atype != 6 || len(payload)+40 != len(packet) || mtu < 56 {
+		return errors.New("invalid IPv6 packet or fragment MTU")
+	}
+	switch byte(meta.proto) {
+	case zctcpip.TCP, zctcpip.UDP, zctcpip.ICMPv6:
+	default:
+		return fmt.Errorf("unsupported IPv6 next header: %d", meta.proto)
+	}
+	id := rand.Uint32()
+	step := (mtu - 48) &^ 7
+	for offset := 0; offset < len(payload); {
+		n := min(step, len(payload)-offset)
+		part := make([]byte, 48+n)
+		copy(part[:40], packet[:40])
+		binary.BigEndian.PutUint16(part[4:6], uint16(8+n))
+		part[6] = 44
+		part[40] = byte(meta.proto)
+		flags := uint16(offset)
+		if offset+n < len(payload) {
+			flags |= 1
+		}
+		binary.BigEndian.PutUint16(part[42:44], flags)
+		binary.BigEndian.PutUint32(part[44:48], id)
+		copy(part[48:], payload[offset:offset+n])
+		if err := send(part); err != nil {
+			return err
+		}
+		offset += n
+	}
+	return nil
 }

@@ -1922,3 +1922,66 @@ func (c *trackingNetConn) recordedDeadlines() []time.Time {
 	defer c.deadlineMu.Unlock()
 	return append([]time.Time(nil), c.deadlines...)
 }
+
+func TestIPv4FragmentsRetainIdentityAndReassemble(t *testing.T) {
+	packet := make(zctcpip.IPv4Packet, 3050)
+	packet[0] = 0x45
+	packet[8] = 64
+	packet[9] = 17
+	packet.SetTotalLength(uint16(len(packet)))
+	packet.SetIdentification(1234)
+	binary.BigEndian.PutUint16(packet[6:], 0x4000)
+	for i := 20; i < len(packet); i++ {
+		packet[i] = byte(i)
+	}
+	var body []byte
+	var count int
+	err := sendIPv4Fragments(packet, 1500, func(data []byte) error {
+		part := zctcpip.IPv4Packet(data)
+		flags := binary.BigEndian.Uint16(part[6:])
+		if err := part.Verify(); err != nil {
+			t.Fatal(err)
+		}
+		if len(part) > 1500 || part.Identification() != 1234 || int(flags&0x1fff)*8 != len(body) || flags&0x4000 != 0 {
+			t.Fatalf("invalid fragment: len=%d flags=%04x", len(part), flags)
+		}
+		body = append(body, part.Payload()...)
+		if more := flags&0x2000 != 0; more != (len(body) < len(packet)-20) {
+			t.Fatalf("MF=%v body=%d", more, len(body))
+		}
+		count++
+		return nil
+	})
+	if err != nil || count != 3 || !bytes.Equal(body, packet.Payload()) {
+		t.Fatalf("reassembly count=%d err=%v", count, err)
+	}
+}
+
+func TestIPv6FragmentsPreserveNextHeaderAndPayload(t *testing.T) {
+	packet := make([]byte, 3050)
+	packet[0], packet[6] = 0x60, 17
+	binary.BigEndian.PutUint16(packet[4:6], uint16(len(packet)-40))
+	for i := 40; i < len(packet); i++ {
+		packet[i] = byte(i)
+	}
+	var body []byte
+	var id uint32
+	err := sendIPv6Fragments(packet, 1500, func(part []byte) error {
+		flags := binary.BigEndian.Uint16(part[42:44])
+		currentID := binary.BigEndian.Uint32(part[44:48])
+		if len(body) == 0 {
+			id = currentID
+		}
+		if len(part) > 1500 || part[6] != 44 || part[40] != 17 || int(flags&^7) != len(body) || currentID != id {
+			t.Fatal("invalid fragment metadata")
+		}
+		body = append(body, part[48:]...)
+		if (flags&1 != 0) != (len(body) < len(packet)-40) {
+			t.Fatal("invalid final fragment marker")
+		}
+		return nil
+	})
+	if err != nil || !bytes.Equal(packet[40:], body) {
+		t.Fatalf("bad IPv6 reassembly: %v", err)
+	}
+}
