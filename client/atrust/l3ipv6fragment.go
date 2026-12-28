@@ -11,26 +11,42 @@ import (
 type fragmentKey struct {
 	src, dst [16]byte
 	id       uint32
+	ipv4     bool
+	protocol byte
 }
 
-type ipv6Datagram struct {
-	header        [40]byte
+type ipDatagram struct {
+	header        []byte
 	protocol      byte
 	data          []byte
-	blocks        [1024]byte // one bit for each eight-byte offset in the IPv6 payload
+	blocks        [1024]byte // one bit for each eight-byte offset in the IP payload
 	received, end int
 	expires       time.Time
 }
 
-type ipv6Fragments struct {
+type ipFragments struct {
 	mu      sync.Mutex
-	pending map[fragmentKey]*ipv6Datagram
+	pending map[fragmentKey]*ipDatagram
 }
 
-// packet passes an ordinary IP packet through. For a fragmented IPv6
+// packet passes an ordinary IP packet through. For a fragmented IP
 // datagram it returns the reassembled packet only on completion. An invalid
 // or overlapping fragment discards its datagram without affecting other flows.
-func (f *ipv6Fragments) packet(p []byte) []byte {
+func (f *ipFragments) packet(p []byte) []byte {
+	if len(p) >= 20 && p[0]>>4 == 4 {
+		flags := binary.BigEndian.Uint16(p[6:8])
+		if flags&0x3fff == 0 {
+			return p
+		}
+		hlen := int(p[0]&15) * 4
+		if hlen < 20 || hlen > len(p) || int(binary.BigEndian.Uint16(p[2:4])) != len(p) {
+			return nil
+		}
+		key := fragmentKey{ipv4: true, protocol: p[9], id: uint32(binary.BigEndian.Uint16(p[4:6]))}
+		copy(key.src[:4], p[12:16])
+		copy(key.dst[:4], p[16:20])
+		return f.add(key, p[:hlen], p[9], p[hlen:], int(flags&0x1fff)*8, flags&0x2000 != 0)
+	}
 	if len(p) < 40 || p[0]>>4 != 6 || p[6] != 44 {
 		return p
 	}
@@ -56,8 +72,13 @@ func (f *ipv6Fragments) packet(p []byte) []byte {
 			return ipv6WithoutFragment(p[:40], p[40], payload)
 		}
 	}
-	end := offset + len(payload)
+
 	key := fragmentKey{src: [16]byte(p[8:24]), dst: [16]byte(p[24:40]), id: binary.BigEndian.Uint32(p[44:48])}
+	return f.add(key, p[:40], p[40], payload, offset, more)
+}
+
+func (f *ipFragments) add(key fragmentKey, header []byte, protocol byte, payload []byte, offset int, more bool) []byte {
+	end := offset + len(payload)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if end > 65535 || len(payload) == 0 || (more && len(payload)%8 != 0) {
@@ -77,9 +98,9 @@ func (f *ipv6Fragments) packet(p []byte) []byte {
 			return nil
 		}
 		if f.pending == nil {
-			f.pending = make(map[fragmentKey]*ipv6Datagram)
+			f.pending = make(map[fragmentKey]*ipDatagram)
 		}
-		d = &ipv6Datagram{end: -1, expires: now.Add(time.Minute)}
+		d = &ipDatagram{end: -1, expires: now.Add(time.Minute)}
 		f.pending[key] = d
 	}
 	if (d.end >= 0 && (end > d.end || !more || (more && end == d.end))) || (!more && len(d.data) > end) {
@@ -98,8 +119,8 @@ func (f *ipv6Fragments) packet(p []byte) []byte {
 		d.end = end
 	}
 	if offset == 0 {
-		copy(d.header[:], p[:40])
-		d.protocol = p[40]
+		d.header = append([]byte(nil), header...)
+		d.protocol = protocol
 	}
 	if end > len(d.data) {
 		d.data = append(d.data, make([]byte, end-len(d.data))...)
@@ -110,7 +131,17 @@ func (f *ipv6Fragments) packet(p []byte) []byte {
 		return nil
 	}
 	delete(f.pending, key)
-	return ipv6WithoutFragment(d.header[:], d.protocol, d.data[:d.end])
+	if key.ipv4 {
+		if len(d.header)+d.end > 65535 {
+			return nil
+		}
+		out := zctcpip.IPv4Packet(append(d.header, d.data...))
+		out.SetTotalLength(uint16(len(out)))
+		binary.BigEndian.PutUint16(out[6:8], 0)
+		out.ResetChecksum()
+		return out
+	}
+	return ipv6WithoutFragment(d.header, d.protocol, d.data[:d.end])
 }
 
 func ipv6WithoutFragment(header []byte, protocol byte, payload []byte) []byte {

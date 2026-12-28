@@ -231,6 +231,14 @@ func (s *Stack) processIPV4(packet zctcpip.IPv4Packet) error {
 	if len(packet) < 20 || int(packet.HeaderLen()) < 20 || packet.HeaderLen() > packet.TotalLen() || int(packet.TotalLen()) > len(packet) {
 		return fmt.Errorf("invalid IPv4 packet length")
 	}
+	if binary.BigEndian.Uint16(packet[6:8])&0x3fff != 0 {
+		if q, ok := s.l3Conn.(interface{ ReassembleIPv4Packet([]byte) []byte }); ok {
+			packet = q.ReassembleIPv4Packet(packet[:packet.TotalLen()])
+			if packet == nil {
+				return nil
+			}
+		}
+	}
 	switch packet.Protocol() {
 	case zctcpip.TCP:
 		if packet.DataLen() < 20 {

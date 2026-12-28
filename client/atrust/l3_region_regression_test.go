@@ -82,7 +82,7 @@ func TestIPv6AtomicFragmentDoesNotDisturbReassembly(t *testing.T) {
 		if reversed {
 			first, last = last, first
 		}
-		var fragments ipv6Fragments
+		var fragments ipFragments
 		if got := fragments.packet(first); got != nil {
 			t.Fatalf("premature output %x", got)
 		}

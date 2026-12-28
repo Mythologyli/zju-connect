@@ -12,7 +12,7 @@ import (
 )
 
 type L3Conn struct {
-	fragments   ipv6Fragments
+	fragments   ipFragments
 	l3Tunnel    *L3Tunnel
 	writePacket func([]byte) error
 	queueMu     sync.Mutex
@@ -78,6 +78,9 @@ type queuedL3Packet struct {
 	data  []byte
 	appID string
 }
+
+// ReassembleIPv4Packet keeps non-initial fragments out of port-based policy matching.
+func (c *L3Conn) ReassembleIPv4Packet(p []byte) []byte { return c.fragments.packet(p) }
 
 // ReassembleIPv6Packet lets TUN inspect the transport header before choosing
 // a DNS policy or TCP proxy. A nil result means no complete datagram yet.
