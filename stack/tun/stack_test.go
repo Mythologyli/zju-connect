@@ -4,6 +4,7 @@ package tun
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/client/atrust"
 	"github.com/mythologyli/zju-connect/internal/zctcpip"
+	"github.com/mythologyli/zju-connect/resolve"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -32,6 +34,103 @@ func (c *recordingL3Conn) Write(packet []byte) (int, error) {
 }
 
 func (*recordingL3Conn) Close() error { return nil }
+
+type domainQueue struct {
+	recordingL3Conn
+	reassembly atrust.L3Conn
+	rule       client.DomainResource
+}
+
+func (q *domainQueue) ReassembleIPv6Packet(p []byte) []byte {
+	return q.reassembly.ReassembleIPv6Packet(p)
+}
+
+func (q *domainQueue) EnqueueDomainPacket(packet []byte, rule client.DomainResource) (int, error) {
+	q.rule = rule
+	return q.Write(packet)
+}
+
+func TestResolvedDomainReachesTUNQueue(t *testing.T) {
+	const host = "api.service.example"
+	policy := &client.ApplicationDomainPolicy{Pattern: "*.service.example", AuthDomain: "*.service.example", SinglePort: true}
+	rules := client.DomainResources{".service.example": {{Policy: policy, MatchFullHost: true, AppID: "app", NodeGroupID: "line", EnableTCPPrefL3: true, Protocol: "all", PortMin: 443, PortMax: 443}}}
+	r := resolve.NewResolver(nil, "", "", 60, rules, nil, false)
+	defer r.Close()
+	for _, ip := range []net.IP{net.IPv4(192, 0, 2, 90), net.ParseIP("2001:db8::90")} {
+		r.SetPermanentDNS(host, ip)
+		if _, ok := r.StaticDNSAddresses(host); !ok {
+			t.Fatal("no DNS answer")
+		}
+		for _, proto := range []byte{6, 17} {
+			q := &domainQueue{}
+			s := &Stack{endpoint: &Endpoint{client: &atrust.Client{}}, l3Conn: q, ipPool: r.IPPool}
+			size := 8
+			if proto == 6 {
+				size = 20
+			}
+			payload := make([]byte, size)
+			binary.BigEndian.PutUint16(payload, 34567)
+			binary.BigEndian.PutUint16(payload[2:], 443)
+			if proto == 6 {
+				payload[12] = 5 << 4
+				payload[13] = 2
+			} else {
+				binary.BigEndian.PutUint16(payload[4:], uint16(size))
+			}
+			var err error
+			if v4 := ip.To4(); v4 != nil {
+				pkt := append(make([]byte, 20), payload...)
+				pkt[0] = 0x45
+				pkt[9] = proto
+				binary.BigEndian.PutUint16(pkt[2:], uint16(len(pkt)))
+				copy(pkt[16:20], v4)
+				err = s.processIPV4(pkt)
+			} else {
+				pkt := append(make([]byte, 40), payload...)
+				pkt[0] = 0x60
+				pkt[6] = proto
+				binary.BigEndian.PutUint16(pkt[4:], uint16(size))
+				copy(pkt[24:40], ip)
+				err = s.processIPv6(pkt)
+			}
+			if err != nil || q.rule.ResolvedHost != host || q.rule.Policy != policy || q.rule.AppID != "app" || q.rule.NodeGroupID != "line" {
+				t.Fatalf("destination %v protocol %d: rule=%+v err=%v", ip, proto, q.rule, err)
+			}
+		}
+	}
+}
+
+func TestFragmentedIPv6UsesDNSPolicyAfterReassembly(t *testing.T) {
+	host := "echo.example"
+	dst := net.ParseIP("2001:db8::44")
+	rules := client.DomainResources{host: {{Protocol: "udp", PortMin: 9000, PortMax: 9000, AppID: "echo", NodeGroupID: "group"}}}
+	r := resolve.NewResolver(nil, "", "", 60, rules, nil, false)
+	defer r.Close()
+	r.SetPermanentDNS(host, dst)
+	if _, ok := r.StaticDNSAddresses(host); !ok {
+		t.Fatal("DNS lookup")
+	}
+	q := &domainQueue{}
+	s := &Stack{endpoint: &Endpoint{client: &atrust.Client{}}, l3Conn: q, ipPool: r.IPPool}
+	frag := func(offset uint16) []byte {
+		pkt := make([]byte, 56)
+		pkt[0], pkt[5], pkt[6], pkt[40] = 0x60, 16, 44, 17
+		copy(pkt[8:24], net.ParseIP("2001:db8::1"))
+		copy(pkt[24:40], dst)
+		binary.BigEndian.PutUint16(pkt[42:], offset)
+		return pkt
+	}
+	if err := s.processIPv6(frag(8)); err != nil || q.packet != nil {
+		t.Fatal("incomplete fragment submitted", err)
+	}
+	first := frag(1)
+	binary.BigEndian.PutUint16(first[48:], 40000)
+	binary.BigEndian.PutUint16(first[50:], 9000)
+	binary.BigEndian.PutUint16(first[52:], 16)
+	if err := s.processIPv6(first); err != nil || q.rule.ResolvedHost != host || q.rule.AppID != "echo" || len(q.packet) != 56 || q.packet[6] != 17 {
+		t.Fatalf("reassembled domain datagram: %+v, err %v", q.rule, err)
+	}
+}
 
 func TestStaticResourceMatchBoundaries(t *testing.T) {
 	s := &Stack{ipResources: []client.IPResource{

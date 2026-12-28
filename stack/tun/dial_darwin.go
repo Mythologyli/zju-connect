@@ -1,33 +1,22 @@
 package tun
 
 import (
-	"context"
-	"net"
+	"errors"
+	"syscall"
 
-	"github.com/mythologyli/zju-connect/resolve"
-	"inet.af/netaddr"
+	"golang.org/x/sys/unix"
 )
 
-func (s *Stack) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
-	if s.endpoint.client.CanUseTCPTunnel() && !resolve.TCPPrefersL3(ctx) {
-		return s.endpoint.client.DialTCP(ctx, addr)
+// The upper dialer already decided to use the VPN. Installed system
+// routes may lag that policy, so always scope these sockets to the utun.
+func (ep *Endpoint) bindInterface(network, _ string, c syscall.RawConn) error {
+	level, opt := unix.IPPROTO_IP, unix.IP_BOUND_IF
+	if network == "tcp6" || network == "udp6" {
+		level, opt = unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF
 	}
-
-	s.endpoint.configMu.RLock()
-	defer s.endpoint.configMu.RUnlock()
-	prefix, ok := netaddr.FromStdIP(addr.IP)
-	if ok && s.endpoint.ipSet.Contains(prefix) {
-		return s.endpoint.tcpDialer.Dial("tcp4", addr.String())
-	}
-	return net.DialTCP("tcp4", nil, addr)
-}
-
-func (s *Stack) DialUDP(ctx context.Context, addr *net.UDPAddr) (net.Conn, error) {
-	s.endpoint.configMu.RLock()
-	defer s.endpoint.configMu.RUnlock()
-	prefix, ok := netaddr.FromStdIP(addr.IP)
-	if ok && s.endpoint.ipSet.Contains(prefix) {
-		return s.endpoint.udpDialer.Dial("udp4", addr.String())
-	}
-	return net.DialUDP("udp4", nil, addr)
+	var bindErr error
+	err := c.Control(func(fd uintptr) {
+		bindErr = unix.SetsockoptInt(int(fd), level, opt, ep.ifceIndex)
+	})
+	return errors.Join(err, bindErr)
 }

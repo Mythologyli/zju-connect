@@ -4,12 +4,11 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"os/exec"
 	"sync"
-	"syscall"
 
 	tun "github.com/mythologyli/sing-tun"
 	"github.com/mythologyli/zju-connect/client"
@@ -26,9 +25,7 @@ type Endpoint struct {
 	writeLock sync.Mutex
 	configMu  sync.RWMutex
 	ip        net.IP
-
-	tcpDialer *net.Dialer
-	udpDialer *net.Dialer
+	ip6       net.IP
 }
 
 func (ep *Endpoint) Write(buf []byte) error {
@@ -62,6 +59,7 @@ func NewStack(vpnClient client.Client, dnsHijack, fakeIP bool, ipResources []cli
 	s := &Stack{}
 	s.ipResources = ipResources
 	s.fakeIP = fakeIP
+	s.dnsHijack = dnsHijack
 	s.endpoint = &Endpoint{
 		client: vpnClient,
 	}
@@ -70,16 +68,21 @@ func NewStack(vpnClient client.Client, dnsHijack, fakeIP bool, ipResources []cli
 	if err != nil {
 		return nil, err
 	}
-	ipPrefix, _ := netip.ParsePrefix(s.endpoint.ip.String() + "/32")
+	v4, v6, err := tunAddresses(s.endpoint.ip, vpnClient)
+	if err != nil {
+		return nil, err
+	}
+	if len(v6) > 0 {
+		s.endpoint.ip6 = net.IP(v6[0].Addr().AsSlice())
+	}
 	tunName := "ZJU-Connect"
 	tunName = tun.CalculateInterfaceName(tunName)
 
 	tunOptions := tun.Options{
-		Name: tunName,
-		MTU:  MTU,
-		Inet4Address: []netip.Prefix{
-			ipPrefix,
-		},
+		Name:         tunName,
+		MTU:          MTU,
+		Inet4Address: v4,
+		Inet6Address: v6,
 	}
 	if dnsHijack {
 		tunOptions.AutoRoute = true
@@ -96,35 +99,8 @@ func NewStack(vpnClient client.Client, dnsHijack, fakeIP bool, ipResources []cli
 	s.endpoint.ifceName = tunName
 	log.Printf("Interface Name: %s\n", tunName)
 
-	// We need this dialer to bind to device otherwise packets will not be sent via TUN
-	s.endpoint.tcpDialer = &net.Dialer{
-		LocalAddr: &net.TCPAddr{
-			IP:   s.endpoint.ip,
-			Port: 0,
-		},
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				if err := syscall.BindToDevice(int(fd), s.endpoint.ifceName); err != nil {
-					log.Println("Warning: failed to bind to interface", s.endpoint.ifceName)
-				}
-			})
-		},
-	}
-
-	s.endpoint.udpDialer = &net.Dialer{
-		LocalAddr: &net.UDPAddr{
-			IP:   s.endpoint.ip,
-			Port: 0,
-		},
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				if err := syscall.BindToDevice(int(fd), s.endpoint.ifceName); err != nil {
-					log.Println("Warning: failed to bind to interface", s.endpoint.ifceName)
-				}
-			})
-		},
-	}
 	client.RegisterIPUpdateHandler(vpnClient, s.updateIP)
+	client.RegisterIPv6UpdateHandler(vpnClient, s.updateIPv6)
 
 	return s, nil
 }
@@ -144,13 +120,43 @@ func (s *Stack) updateIP(ip net.IP) error {
 	if output, err := add.CombinedOutput(); err != nil {
 		return fmt.Errorf("add virtual IP: %w: %s", err, output)
 	}
-	del := exec.Command("ip", "address", "del", oldIP.String()+"/32", "dev", s.endpoint.ifceName)
-	if output, err := del.CombinedOutput(); err != nil {
-		_ = exec.Command("ip", "address", "del", newIP.String()+"/32", "dev", s.endpoint.ifceName).Run()
-		return fmt.Errorf("remove old virtual IP: %w: %s", err, output)
+	if oldIP.To4() != nil {
+		del := exec.Command("ip", "address", "del", oldIP.String()+"/32", "dev", s.endpoint.ifceName)
+		if output, err := del.CombinedOutput(); err != nil {
+			_ = exec.Command("ip", "address", "del", newIP.String()+"/32", "dev", s.endpoint.ifceName).Run()
+			return fmt.Errorf("remove old virtual IP: %w: %s", err, output)
+		}
 	}
 	s.endpoint.ip = append(net.IP(nil), newIP...)
-	s.endpoint.tcpDialer.LocalAddr = &net.TCPAddr{IP: append(net.IP(nil), newIP...)}
-	s.endpoint.udpDialer.LocalAddr = &net.UDPAddr{IP: append(net.IP(nil), newIP...)}
+	return nil
+}
+
+func (s *Stack) RemoveRoute(target string) error {
+	return exec.Command("ip", "route", "del", target, "dev", s.endpoint.ifceName).Run()
+}
+
+func (s *Stack) updateIPv6(ip net.IP) error {
+	if ip.To16() == nil || ip.To4() != nil {
+		return fmt.Errorf("invalid IPv6 virtual address %v", ip)
+	}
+	ep := s.endpoint
+	ep.configMu.Lock()
+	defer ep.configMu.Unlock()
+	if ip.Equal(ep.ip6) {
+		return nil
+	}
+	add := exec.Command("ip", "-6", "address", "replace", ip.String()+"/128", "dev", ep.ifceName)
+	if output, err := add.CombinedOutput(); err != nil {
+		return fmt.Errorf("add IPv6 address: %w: %s", err, output)
+	}
+	if ep.ip6 != nil {
+		if err := exec.Command("ip", "-6", "address", "del", ep.ip6.String()+"/128", "dev", ep.ifceName).Run(); err != nil {
+			return errors.Join(err, exec.Command("ip", "-6", "address", "del", ip.String()+"/128", "dev", ep.ifceName).Run())
+		}
+	}
+	ep.ip6 = append(net.IP(nil), ip...)
+	if ep.ip == nil || ep.ip.To4() == nil {
+		ep.ip = append(net.IP(nil), ip...)
+	}
 	return nil
 }

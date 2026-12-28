@@ -4,11 +4,13 @@ package tun
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/miekg/dns"
 	tun "github.com/mythologyli/sing-tun"
@@ -22,11 +24,12 @@ import (
 	"github.com/mythologyli/zju-connect/resolve"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	gvisorstack "gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 const MTU uint32 = 1400
-const maxInboundPacketSize = 1500
+const maxInboundPacketSize = 65535 + 40
 
 type Stack struct {
 	endpoint            *Endpoint
@@ -35,11 +38,14 @@ type Stack struct {
 	l3Conn              io.ReadWriteCloser
 	resolve             zcdns.LocalServer
 	ipResources         []client.IPResource
+	policyMu            sync.RWMutex
 	resourceIndexOnce   sync.Once
 	resourceIndex       *ipresource.Index
 	resourceCache       *resourceDecisionCache
 	ipPool              *ippool.IPPool[[]client.DomainResource]
 	fakeIP              bool
+	dnsHijack           bool
+	nativeFlows         atomic.Int64
 }
 
 func (s *Stack) SetupResolve(r zcdns.LocalServer) {
@@ -72,7 +78,7 @@ func (s *Stack) Run() {
 		for {
 			n, err := s.l3Conn.Read(buf)
 			if err != nil {
-				if hook_func.IsTerminal() {
+				if hook_func.IsTerminal() || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 					return
 				}
 				panic(err)
@@ -114,6 +120,8 @@ func (s *Stack) Run() {
 		switch ipVersion := packet[0] >> 4; ipVersion {
 		case zctcpip.IPv4Version:
 			err = s.processIPV4(packet)
+		case 6:
+			err = s.processIPv6(packet)
 		default:
 			err = fmt.Errorf("unsupport IP version %d", ipVersion)
 		}
@@ -125,7 +133,120 @@ func (s *Stack) Run() {
 	}
 }
 
+func (s *Stack) processIPv6(packet []byte) error {
+	if len(packet) >= 40 && packet[6] == 44 {
+		if q, ok := s.l3Conn.(interface{ ReassembleIPv6Packet([]byte) []byte }); ok {
+			packet = q.ReassembleIPv6Packet(packet)
+			if packet == nil {
+				return nil
+			}
+		}
+	}
+	if len(packet) < 40 || 40+int(binary.BigEndian.Uint16(packet[4:6])) != len(packet) {
+		return fmt.Errorf("invalid IPv6 length")
+	}
+	destination := net.IP(packet[24:40])
+	if !destination.IsGlobalUnicast() {
+		return nil
+	}
+	s.policyMu.RLock()
+	defer s.policyMu.RUnlock()
+	if packet[6] == 44 {
+		// Other transports may handle fragments internally.
+		if _, ok := s.endpoint.client.(client.IPv6AddressProvider); !ok {
+			return client.ErrResourceNotFound
+		}
+		_, err := s.writeOutboundPacket(packet)
+		return err
+	}
+	var protocol string
+	switch packet[6] {
+	case 6:
+		protocol = "tcp"
+	case 17:
+		protocol = "udp"
+	case 58:
+		protocol = "icmp"
+	default:
+		return client.ErrResourceNotFound
+	}
+	if (protocol == "tcp" && len(packet) < 60) || (protocol == "udp" && len(packet) < 48) || (protocol == "icmp" && len(packet) < 44) {
+		return io.ErrUnexpectedEOF
+	}
+	port := -1
+	if protocol == "tcp" || protocol == "udp" {
+		port = int(binary.BigEndian.Uint16(packet[42:44]))
+		if protocol == "udp" && port == 53 && s.dnsHijack && s.resolve.CheckDnsHijack(destination) {
+			udp := zctcpip.UDPPacket(packet[40:])
+			if !udp.Valid() {
+				return fmt.Errorf("invalid IPv6 UDP length")
+			}
+			go s.answerIPv6DNS(append([]byte(nil), packet...))
+			return nil
+		}
+	}
+	if handled, err := s.enqueueRegistered(packet); handled {
+		return err
+	}
+	domain, rules, _, ambiguous := s.ipPool.LookupDomain(destination)
+	if ambiguous {
+		return client.ErrResourceNotFound
+	}
+	if client.DomainResourceExcluded(rules, protocol, port) {
+		return client.ErrResourceNotFound
+	}
+	rule, domainMatched := client.MatchDomainResource(rules, protocol, port)
+	_, ipMatched := s.matchStaticResource(destination, protocol, port)
+	if !domainMatched && !ipMatched {
+		return client.ErrResourceNotFound
+	}
+	if protocol == "tcp" && port >= 0 && s.endpoint.client.CanUseTCPTunnel() {
+		_, domainTCP := client.MatchDomainResourceWhere(rules, protocol, port, func(r client.DomainResource) bool { return !r.EnableTCPPrefL3 })
+		_, ipTCP := s.resourceIndex.MatchWhere(destination, protocol, port, func(r client.IPResource) bool { return !r.EnableTCPPrefL3 })
+		if domainTCP || (!domainMatched && ipMatched && ipTCP) {
+			pkt := gvisorstack.NewPacketBuffer(gvisorstack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
+			defer pkt.DecRef()
+			s.tcpListenerEndpoint.dispatcher.DeliverNetworkPacket(ipv6.ProtocolNumber, pkt)
+			return nil
+		}
+	}
+
+	if domainMatched && rule.AppID != "" {
+		if q, ok := s.l3Conn.(interface {
+			EnqueueDomainPacket([]byte, client.DomainResource) (int, error)
+		}); ok {
+			rule.ResolvedHost = domain
+			_, err := q.EnqueueDomainPacket(packet, rule)
+			return err
+		}
+	}
+	if _, ok := s.endpoint.client.(client.IPv6AddressProvider); !ok {
+		return client.ErrResourceNotFound
+	}
+	_, err := s.writeOutboundPacket(packet)
+	return err
+}
+
 func (s *Stack) processIPV4(packet zctcpip.IPv4Packet) error {
+	if len(packet) < 20 || int(packet.HeaderLen()) < 20 || packet.HeaderLen() > packet.TotalLen() || int(packet.TotalLen()) > len(packet) {
+		return fmt.Errorf("invalid IPv4 packet length")
+	}
+	switch packet.Protocol() {
+	case zctcpip.TCP:
+		if packet.DataLen() < 20 {
+			return io.ErrUnexpectedEOF
+		}
+	case zctcpip.UDP:
+		if packet.DataLen() < 8 {
+			return io.ErrUnexpectedEOF
+		}
+	case zctcpip.ICMP:
+		if packet.DataLen() < 4 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	s.policyMu.RLock()
+	defer s.policyMu.RUnlock()
 	protocol := ""
 	port := -1
 	switch packet.Protocol() {
@@ -135,6 +256,9 @@ func (s *Stack) processIPV4(packet zctcpip.IPv4Packet) error {
 	case zctcpip.UDP:
 		udpPacket := zctcpip.UDPPacket(packet.Payload())
 		if s.shouldHijackUDPDns(packet, udpPacket) {
+			if !udpPacket.Valid() {
+				return fmt.Errorf("invalid IPv4 UDP length")
+			}
 			newPacket := make(zctcpip.IPv4Packet, len(packet))
 			copy(newPacket, packet)
 			newUdpPacket := zctcpip.UDPPacket(newPacket.Payload())
@@ -151,18 +275,41 @@ func (s *Stack) processIPV4(packet zctcpip.IPv4Packet) error {
 		return fmt.Errorf("protocol %d not supported, skip", packet.Protocol())
 	}
 
-	domain, resources, ok := s.ipPool.GetDomain(packet.DestinationIP())
+	if handled, err := s.enqueueRegistered(packet); handled {
+		return err
+	}
+	domain, resources, ok, ambiguous := s.ipPool.LookupDomain(packet.DestinationIP())
+	if ambiguous {
+		return client.ErrResourceNotFound
+	}
 	if ok {
 		log.DebugPrintf("IP to domain %s", domain)
+		if client.DomainResourceExcluded(resources, protocol, port) {
+			return client.ErrResourceNotFound
+		}
 
-		if _, matched := client.MatchDomainResource(resources, protocol, port); matched {
+		if rule, matched := client.MatchDomainResource(resources, protocol, port); matched {
 			if protocol == "tcp" {
-				_, tcpTunnelMatched := client.MatchDomainResourceWhere(resources, protocol, port, func(resource client.DomainResource) bool {
-					return !resource.EnableTCPPrefL3
-				})
-				return s.processIPV4TCP(packet, packet.Payload(), tcpTunnelMatched)
-			} else {
+				if _, ok := client.MatchDomainResourceWhere(resources, protocol, port, func(r client.DomainResource) bool { return !r.EnableTCPPrefL3 }); ok {
+					return s.processIPV4TCP(packet, packet.Payload(), true)
+				}
+			}
+			if packet.DestinationIP().IsGlobalUnicast() && rule.AppID != "" {
+				if queue, ok := s.l3Conn.(interface {
+					EnqueueDomainPacket([]byte, client.DomainResource) (int, error)
+				}); ok {
+					rule.ResolvedHost = domain
+					_, err := queue.EnqueueDomainPacket(packet, rule)
+					return err
+				}
+			}
+			switch protocol {
+			case "tcp":
+				return s.processIPV4TCP(packet, packet.Payload(), false)
+			case "udp":
 				return s.processIPV4UDP(packet, packet.Payload())
+			case "icmp":
+				return s.processIPV4ICMP(packet, packet.Payload())
 			}
 		}
 	}
@@ -189,6 +336,8 @@ func (s *Stack) processIPV4(packet zctcpip.IPv4Packet) error {
 }
 
 func (s *Stack) matchesStaticResource(destination net.IP, protocol string, port int) bool {
+	s.policyMu.RLock()
+	defer s.policyMu.RUnlock()
 	ip, ok := ipresource.IPv4Uint32(destination)
 	if !ok {
 		return false
@@ -214,6 +363,32 @@ func (s *Stack) matchStaticResource(destination net.IP, protocol string, port in
 	return s.resourceIndex.Match(destination, protocol, port)
 }
 
+func (s *Stack) UpdateIPResources(resources []client.IPResource) {
+	index := ipresource.New(resources)
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	s.resourceIndexOnce.Do(func() {})
+	s.ipResources, s.resourceIndex, s.resourceCache = resources, index, newResourceDecisionCache()
+}
+
+// Proxy-owned sockets have a more specific binding than an IP-to-hostname
+// cache entry. Ordinary TUN traffic pays no extra packet parse without them.
+func (s *Stack) enqueueRegistered(packet []byte) (bool, error) {
+	if s.nativeFlows.Load() != 0 {
+		if q, ok := s.l3Conn.(interface{ EnqueueRegisteredPacket([]byte) (bool, error) }); ok {
+			return q.EnqueueRegisteredPacket(packet)
+		}
+	}
+	return false, nil
+}
+
+func (s *Stack) writeOutboundPacket(packet []byte) (int, error) {
+	if queue, ok := s.l3Conn.(interface{ EnqueuePacket([]byte) (int, error) }); ok {
+		return queue.EnqueuePacket(packet)
+	}
+	return s.l3Conn.Write(packet)
+}
+
 func (s *Stack) processIPV4TCP(packet zctcpip.IPv4Packet, tcpPacket zctcpip.TCPPacket, useTCPTunnel bool) error {
 	log.DebugPrintf("receive tcp %s:%d -> %s:%d", packet.SourceIP(), tcpPacket.SourcePort(), packet.DestinationIP(), tcpPacket.DestinationPort())
 
@@ -230,9 +405,9 @@ func (s *Stack) processIPV4TCP(packet zctcpip.IPv4Packet, tcpPacket zctcpip.TCPP
 		return nil
 	}
 
-	n, err := s.l3Conn.Write(packet)
+	n, err := s.writeOutboundPacket(packet)
 	if err != nil {
-		if errors.Is(err, client.ErrResourceNotFound) {
+		if hook_func.IsTerminal() || errors.Is(err, net.ErrClosed) || errors.Is(err, client.ErrResourceNotFound) || errors.Is(err, io.ErrShortWrite) {
 			return err
 		}
 		panic(err)
@@ -250,9 +425,9 @@ func (s *Stack) processIPV4UDP(packet zctcpip.IPv4Packet, udpPacket zctcpip.UDPP
 		return s.endpoint.Write(packet)
 	}
 
-	n, err := s.l3Conn.Write(packet)
+	n, err := s.writeOutboundPacket(packet)
 	if err != nil {
-		if errors.Is(err, client.ErrResourceNotFound) {
+		if hook_func.IsTerminal() || errors.Is(err, net.ErrClosed) || errors.Is(err, client.ErrResourceNotFound) || errors.Is(err, io.ErrShortWrite) {
 			return err
 		}
 		panic(err)
@@ -269,9 +444,9 @@ func (s *Stack) processIPV4ICMP(packet zctcpip.IPv4Packet, icmpHeader zctcpip.IC
 		return nil
 	}
 
-	n, err := s.l3Conn.Write(packet)
+	n, err := s.writeOutboundPacket(packet)
 	if err != nil {
-		if errors.Is(err, client.ErrResourceNotFound) {
+		if hook_func.IsTerminal() || errors.Is(err, net.ErrClosed) || errors.Is(err, client.ErrResourceNotFound) || errors.Is(err, io.ErrShortWrite) {
 			return err
 		}
 		panic(err)
@@ -284,7 +459,7 @@ func (s *Stack) processIPV4ICMP(packet zctcpip.IPv4Packet, icmpHeader zctcpip.IC
 
 // only can handle udp dns query!
 func (s *Stack) shouldHijackUDPDns(ipHeader zctcpip.IPv4Packet, udpHeader zctcpip.UDPPacket) bool {
-	if udpHeader.DestinationPort() != 53 {
+	if !s.dnsHijack || udpHeader.DestinationPort() != 53 {
 		return false
 	}
 	return s.resolve.CheckDnsHijack(ipHeader.DestinationIP())
@@ -292,24 +467,9 @@ func (s *Stack) shouldHijackUDPDns(ipHeader zctcpip.IPv4Packet, udpHeader zctcpi
 
 func (s *Stack) doHijackUDPDns(ipHeader zctcpip.IPv4Packet, udpHeader zctcpip.UDPPacket) {
 	log.DebugPrintf("hijack dns %s:%d -> %s:%d", ipHeader.SourceIP(), udpHeader.SourcePort(), ipHeader.DestinationIP(), udpHeader.DestinationPort())
-	msg := dns.Msg{}
-	if err := msg.Unpack(udpHeader.Payload()); err != nil {
-		log.Printf("unpack dns msg error: %v", err)
-		return
-	}
-	ctx := context.Background()
-	if s.fakeIP && s.endpoint.client.CanUseTCPTunnel() {
-		ctx = context.WithValue(ctx, resolve.ContextKeyFakeIP, true)
-	}
-	resMsg, err := s.resolve.HandleDnsMsg(ctx, &msg)
+	resByte, err := s.dnsPayload(udpHeader, int(MTU)-int(ipHeader.HeaderLen())-8)
 	if err != nil {
-		log.Printf("hijack dns %s:%d -> %s:%d error: %v", ipHeader.SourceIP(), udpHeader.SourcePort(), ipHeader.DestinationIP(), udpHeader.DestinationPort(), err)
-		return
-	}
-
-	resByte, err := resMsg.Pack()
-	if err != nil {
-		log.Printf("pack dns msg error: %v", err)
+		log.DebugPrintf("DNS query: %v", err)
 		return
 	}
 
@@ -330,4 +490,60 @@ func (s *Stack) doHijackUDPDns(ipHeader zctcpip.IPv4Packet, udpHeader zctcpip.UD
 	newUDPHeader.ResetChecksum(newPacket.PseudoSum())
 	newPacket.ResetChecksum()
 	_ = s.endpoint.Write(newPacket)
+}
+
+func (s *Stack) dnsPayload(request zctcpip.UDPPacket, limit int) ([]byte, error) {
+	var query dns.Msg
+	if err := query.Unpack(request.Payload()); err != nil {
+		return nil, err
+	}
+	if query.Response {
+		return nil, fmt.Errorf("unexpected DNS response on local query path")
+	}
+	ctx := context.Background()
+	if s.fakeIP && s.endpoint.client.CanUseTCPTunnel() {
+		ctx = context.WithValue(ctx, resolve.ContextKeyFakeIP, true)
+	}
+	reply, err := s.resolve.HandleDnsMsg(ctx, &query)
+	if err != nil {
+		return nil, err
+	}
+	size := 512
+	if opt := query.IsEdns0(); opt != nil {
+		size = max(size, int(opt.UDPSize()))
+	}
+	reply.Truncate(min(limit, size))
+	return reply.Pack()
+}
+
+func (s *Stack) answerIPv6DNS(packet []byte) {
+	request := zctcpip.UDPPacket(packet[40:])
+	payload, err := s.dnsPayload(request, int(MTU)-48)
+	if err != nil {
+		log.DebugPrintf("IPv6 DNS query: %v", err)
+		return
+	}
+	reply := ipv6DNSReply(packet, payload)
+	if err := s.endpoint.Write(reply); err != nil {
+		log.DebugPrintf("IPv6 DNS response: %v", err)
+	}
+}
+
+func ipv6DNSReply(packet, payload []byte) []byte {
+	request := zctcpip.UDPPacket(packet[40:])
+	reply := make([]byte, 48+len(payload))
+	reply[0], reply[6], reply[7] = 0x60, 17, 64
+	binary.BigEndian.PutUint16(reply[4:6], uint16(8+len(payload)))
+	copy(reply[8:24], packet[24:40])
+	copy(reply[24:40], packet[8:24])
+	udp := zctcpip.UDPPacket(reply[40:])
+	udp.SetSourcePort(request.DestinationPort())
+	udp.SetDestinationPort(request.SourcePort())
+	udp.SetLength(uint16(len(udp)))
+	copy(udp.Payload(), payload)
+	udp.ResetChecksum(zctcpip.Sum(reply[8:40]) + 17 + uint32(len(udp)))
+	if udp.Checksum() == 0 {
+		udp.SetChecksum([2]byte{255, 255})
+	}
+	return reply
 }
