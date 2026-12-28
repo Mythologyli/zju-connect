@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+
 	"sync"
 	"testing"
 	"time"
@@ -61,7 +61,7 @@ func TestRequestKeepsBodyReadableAfterReturn(t *testing.T) {
 	}))
 	defer server.Close()
 
-	session := NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
+	session := newTLSTestSession(server)
 	req, err := http.NewRequestWithContext(
 		context.Background(), http.MethodGet, session.baseURL+"/passport/v1/public/authConfig", nil)
 	if err != nil {
@@ -81,5 +81,38 @@ func TestRequestKeepsBodyReadableAfterReturn(t *testing.T) {
 	}
 	if string(body) != head+tail {
 		t.Fatalf("body = %q, want %q", body, head+tail)
+	}
+}
+
+func TestRefreshAfterSetupContextEnds(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie("sid")
+		if err != nil || cookie.Value != "initial" || r.Header.Get("x-csrf-token") != "initial-csrf" {
+			t.Error("refresh did not retain the session credentials")
+		}
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "rotated", Path: "/"})
+		_, _ = io.WriteString(w, `{"code":0,"data":{"isLogin":1}}`)
+	}))
+	defer server.Close()
+
+	setupCtx, cancelSetup := context.WithCancel(context.Background())
+	defer cancelSetup()
+	lifecycleCtx, closeClient := context.WithCancel(context.Background())
+	defer closeClient()
+	setup := newTLSTestSessionContext(setupCtx, server)
+	setup.Restore("device", "initial", nil)
+	setup.csrfToken = "initial-csrf"
+	session := setup.WithContext(lifecycleCtx)
+	cancelSetup()
+
+	result, err := session.Refresh(lifecycleCtx)
+	if err != nil || result.SID != "rotated" {
+		t.Fatalf("refresh after setup returned SID %q, error %v", result.SID, err)
+	}
+	session.client.Transport = blockingRoundTripper{}
+	closeClient()
+	_, err = session.Refresh(context.Background())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("refresh after close returned %v, want context.Canceled", err)
 	}
 }

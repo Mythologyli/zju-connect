@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,7 +9,10 @@ import (
 )
 
 func newTLSTestSession(server *httptest.Server) *Session {
-	return NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
+	return newTLSTestSessionContext(context.Background(), server)
+}
+func newTLSTestSessionContext(ctx context.Context, server *httptest.Server) *Session {
+	return NewSessionContext(ctx, strings.TrimPrefix(server.URL, "https://"), nil)
 }
 
 func TestNewSessionUsesTLSKeyLogWriter(t *testing.T) {

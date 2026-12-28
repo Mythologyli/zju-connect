@@ -9,7 +9,6 @@ import (
 	"io"
 	mathrand "math/rand"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"time"
@@ -48,23 +47,48 @@ func WithSharedParams(extra url.Values) url.Values {
 }
 
 type Cookie struct {
-	Host   string `json:"host"`
-	Scheme string `json:"scheme"`
-	Name   string `json:"name"`
-	Value  string `json:"value"`
+	Host     string        `json:"host"`
+	Scheme   string        `json:"scheme"`
+	Name     string        `json:"name"`
+	Value    string        `json:"value"`
+	Path     string        `json:"path,omitempty"`
+	Domain   string        `json:"domain,omitempty"`
+	Expires  int64         `json:"expires,omitempty"`
+	Secure   bool          `json:"secure,omitempty"`
+	HTTPOnly bool          `json:"http_only,omitempty"`
+	SameSite http.SameSite `json:"same_site,omitempty"`
+	Quoted   bool          `json:"quoted,omitempty"`
 }
 
 type ClientAuthData struct {
 	Cookies           []Cookie        `json:"cookies"`
 	DeviceID          string          `json:"device_id"`
 	MACAddresses      []string        `json:"mac_addresses,omitempty"`
+	ServerVersionHost string          `json:"server_version_host,omitempty"`
 	ServerVersionInfo json.RawMessage `json:"server_version_info,omitempty"`
+}
+
+// BelongsToController uses the same host and scheme rules as cookie restore.
+func (c Cookie) BelongsToController(host string) bool {
+	return c.Scheme == "https" && sameControllerHost(c.Host, host)
 }
 
 type ServerVersionInfo struct {
 	Code int `json:"code"`
 	Data struct {
 		Capacities struct {
+			ReportEnv struct {
+				Version string `json:"version"`
+			} `json:"reportEnv"`
+			ClientResource struct {
+				TunV6 struct {
+					Version string `json:"version"`
+				} `json:"tunv6"`
+				Version string `json:"version"`
+			} `json:"clientResource"`
+			SpaSupportIPv6 struct {
+				Version string `json:"version"`
+			} `json:"spaSupportIPv6"`
 			ZeroRTT struct {
 				Version string `json:"version"`
 			} `json:"zeroRTT"`
@@ -93,6 +117,14 @@ func (i ServerVersionInfo) TCPTunnelZeroRTT() bool {
 }
 
 type Session struct {
+	// OnSecurityEvent runs synchronously. Handlers must not re-enter the session.
+	OnSecurityEvent func(SecurityEvent)
+	verifiedConfig  bool
+	antiMITMActive  bool
+	recheckPending  bool
+	lastReport      []byte
+	lastReportSID   string
+
 	ctx          context.Context
 	client       *http.Client
 	deviceID     string
@@ -117,6 +149,10 @@ type Session struct {
 	challengeHandler authchallenge.Handler
 }
 
+// SecurityRecheckPending requests one non-interactive check after login if
+// the password flow encountered a local anti-MITM diagnostic.
+func (s *Session) SecurityRecheckPending() bool { return s.recheckPending }
+
 func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.DialContextFunc) *Session {
 	return NewSessionContext(context.Background(), server, tlsKeyLogWriter, dialContext...)
 }
@@ -131,8 +167,10 @@ func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Wr
 	if len(dialContext) > 0 && dialContext[0] != nil {
 		tr.DialContext = dialContext[0]
 	}
-	jar, _ := cookiejar.New(nil)
-	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second}
+	jar := newSessionCookieJar(server)
+	// Authentication metadata and device reports belong to the controller.
+	// Never replay their headers or bodies to a redirect target, including on 307.
+	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second, CheckRedirect: stopRedirect}
 
 	return &Session{
 		ctx:      ctx,
@@ -144,14 +182,34 @@ func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Wr
 	}
 }
 
+// WithContext hands authentication state to a new request lifetime. Stop
+// using the previous session after handoff. Refresh commits a new cookie jar.
+func (s Session) WithContext(ctx context.Context) *Session {
+	s.ctx = ctx
+	return &s
+}
+
 func (s *Session) request(req *http.Request) (*http.Response, error) {
+	return s.send(s.client, req)
+}
+
+func stopRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+func (s *Session) send(client *http.Client, req *http.Request) (*http.Response, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(req.Context())
 	stop := context.AfterFunc(s.ctx, cancel)
 
-	resp, err := s.client.Do(req.WithContext(ctx))
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
 		stop()
 		cancel()
+		// Keep credentials and event cursors in the URL out of diagnostics.
+		if requestErr, ok := err.(*url.Error); ok {
+			return nil, requestErr.Err
+		}
 		return nil, err
 	}
 
@@ -344,15 +402,7 @@ func (s *Session) completeSMS(step authStep) (authStep, error) {
 }
 
 func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, error) {
-	if len(opts.Cookies) > 0 {
-		for _, cookie := range opts.Cookies {
-			c := &http.Cookie{
-				Name:  cookie.Name,
-				Value: cookie.Value,
-			}
-			s.client.Jar.SetCookies(&url.URL{Host: cookie.Host, Scheme: cookie.Scheme}, []*http.Cookie{c})
-		}
-	}
+	s.restoreCookies(opts.Cookies)
 
 	s.deviceID = opts.DeviceID
 	s.macAddresses = opts.MACAddresses
@@ -392,7 +442,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		}
 	}
 	if foundAuthInfo == nil {
-		log.Printf("Available authentication methods: %+v", authInfoList)
+		log.Printf("Gateway advertised %d authentication methods", len(authInfoList))
 		return LoginResult{}, fmt.Errorf("auth type/login domain combination not found: auth type: %s, login domain: %s", method.AuthType(), method.LoginDomain())
 	}
 
@@ -430,18 +480,6 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 }
 
 func sessionCookies(s *Session) (string, []Cookie) {
-	cookies := make([]Cookie, 0)
-	sid := ""
-	for _, cookie := range s.client.Jar.Cookies(&url.URL{Host: s.baseHost, Scheme: "https"}) {
-		if cookie.Name == "sid" {
-			sid = cookie.Value
-		}
-		cookies = append(cookies, Cookie{
-			Host:   s.baseHost,
-			Scheme: "https",
-			Name:   cookie.Name,
-			Value:  cookie.Value,
-		})
-	}
-	return sid, cookies
+	jar := s.client.Jar.(*sessionCookieJar)
+	return jar.snapshot()
 }

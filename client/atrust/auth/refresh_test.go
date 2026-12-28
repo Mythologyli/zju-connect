@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestRefreshUsesLatestCookiesAndCSRF(t *testing.T) {
 		fmt.Fprintf(w, `{"code":0,"data":{"isLogin":1,"security":{"csrfToken":"csrf-%d"}}}`, calls)
 	}))
 	defer server.Close()
-	s := NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
+	s := newTLSTestSession(server)
 	s.Restore("device", "sid-0", nil)
 	s.csrfToken = "csrf-0"
 	for i := 1; i <= 2; i++ {
@@ -52,10 +53,10 @@ func TestRefreshRejectsInvalidResponses(t *testing.T) {
 		invalid   bool
 	}{
 		{"logged out", 200, `{"code":0,"data":{"isLogin":0}}`, false, true},
-		{"invalid SID", 200, `{"code":10000004}`, false, true},
+		{"permission denied", 200, `{"code":10000004}`, false, false},
 		{"expired session", 200, `{"code":75500002}`, false, true},
 		{"unauthorized", 401, `{}`, false, true},
-		{"forbidden", 403, `{}`, false, true},
+		{"forbidden", 403, `{}`, false, false},
 		{"server error", 503, `{"code":0,"data":{"isLogin":1}}`, false, false},
 		{"business error", 200, `{"code":123,"data":{"isLogin":1}}`, false, false},
 		{"missing code", 200, `{"data":{"isLogin":1}}`, false, false},
@@ -72,9 +73,14 @@ func TestRefreshRejectsInvalidResponses(t *testing.T) {
 				fmt.Fprint(w, tt.body)
 			}))
 			defer server.Close()
-			s := NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
+			s := newTLSTestSession(server)
 			s.Restore("device", "old", nil)
 			result, err := s.Refresh(context.Background())
+			if tt.name == "permission denied" || tt.name == "forbidden" {
+				if snap, e := s.Snapshot(); !errors.Is(err, ErrSessionRecheck) || e != nil || snap.SID != "old" {
+					t.Fatalf("denied refresh changed session: %v %v", err, e)
+				}
+			}
 			if err == nil || result.SID != "" || errors.Is(err, ErrSessionInvalid) != tt.invalid {
 				t.Fatalf("refresh = %+v, %v", result, err)
 			}
@@ -93,7 +99,7 @@ func TestSnapshotAfterResourceResponseAndRestorePrecedence(t *testing.T) {
 	}))
 	defer server.Close()
 	host := strings.TrimPrefix(server.URL, "https://")
-	s := NewSession(host, nil)
+	s := newTLSTestSession(server)
 	s.Restore("device", "explicit", []Cookie{{Host: host, Scheme: "https", Name: "sid", Value: "stale"}})
 	if _, err := s.ClientResource(); err != nil {
 		t.Fatal(err)
@@ -111,7 +117,7 @@ func TestRefreshCancellation(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer server.Close()
-	s := NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
+	s := newTLSTestSession(server)
 	s.Restore("device", "sid", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -130,5 +136,45 @@ func TestRefreshCancellation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("refresh did not cancel")
+	}
+}
+
+func TestSnapshotRetainsCookieScopeAndExpiry(t *testing.T) {
+	const host = "vpn.example"
+	origin := &url.URL{Scheme: "https", Host: host, Path: "/auth/login"}
+	expiry := time.Now().Add(time.Hour).Truncate(time.Second)
+	s := NewSession(host, nil)
+	s.Restore("device", "sid", nil)
+	s.client.Jar.SetCookies(origin, []*http.Cookie{
+		{Name: "scoped", Value: "value", Secure: true, HttpOnly: true, Expires: expiry, SameSite: http.SameSiteStrictMode},
+		{Name: "removed", Value: "old", Path: "/"},
+	})
+	s.client.Jar.SetCookies(origin, []*http.Cookie{{Name: "removed", Path: "/", MaxAge: -1}})
+	snapshot, err := s.Snapshot()
+	if err != nil || len(snapshot.Cookies) != 2 {
+		t.Fatalf("snapshot=%+v err=%v", snapshot, err)
+	}
+	for _, c := range snapshot.Cookies {
+		if c.Name == "scoped" && (c.Path != "/auth" || c.Expires != expiry.Unix() || !c.Secure || !c.HTTPOnly || c.SameSite != http.SameSiteStrictMode) {
+			t.Fatalf("scoped cookie=%+v", c)
+		}
+	}
+	resumed := NewSession(host, nil)
+	snapshot.Cookies = append(snapshot.Cookies, Cookie{Name: "expired", Value: "old", Host: host, Scheme: "https", Path: "/", Expires: time.Now().Add(-time.Hour).Unix()})
+	resumed.Restore("device", "", snapshot.Cookies)
+	root := resumed.client.Jar.Cookies(&url.URL{Scheme: "https", Host: host, Path: "/"})
+	scoped := resumed.client.Jar.Cookies(origin)
+	if len(root) != 1 || root[0].Name != "sid" || len(scoped) != 2 {
+		t.Fatalf("root=%v scoped=%v", root, scoped)
+	}
+}
+
+func TestExplicitSIDOverridesScopedCookies(t *testing.T) {
+	s := NewSession("vpn.example", nil)
+	saved := []Cookie{{Host: "vpn.example", Scheme: "https", Path: "/passport", Name: "sid", Value: "old"}, {Host: "vpn.example", Scheme: "https", Path: "/passport", Name: "pref", Value: "preserve"}}
+	s.Restore("dev", "new", saved)
+	got := s.client.Jar.Cookies(&url.URL{Scheme: "https", Host: "vpn.example", Path: "/passport/v1/public/authConfig"})
+	if len(got) != 2 || got[0].Name != "pref" || got[1].Value != "new" || saved[0].Value != "old" {
+		t.Fatal("unexpected cookie precedence or input mutation")
 	}
 }

@@ -42,14 +42,28 @@ type antiMITMAttackData struct {
 	AntiMITMRequest    bool   `json:"antiMITMRequest"`
 	MITMSignature      string `json:"mitmSig"`
 	raw                []byte
+	disabledWithoutKey bool
 }
 
 func (data *antiMITMAttackData) UnmarshalJSON(raw []byte) error {
 	type plain antiMITMAttackData
-	if err := json.Unmarshal(raw, (*plain)(data)); err != nil {
+	decoded := plain{Enable: -1}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return err
 	}
-	data.raw = append(data.raw[:0], raw...)
+	*data = antiMITMAttackData(decoded)
+	data.raw = bytes.Clone(raw)
+	// SDP-ONE with protection off can send four explicit empty strings.
+	// Missing and null fields must not select this format.
+	if data.Enable == 0 && data.DevicePubKeyMod == "" && data.DevicePubKeyExp == "" && data.RSACert == "" && data.SM2EncCert == "" {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return err
+		}
+		data.disabledWithoutKey = string(fields["enable"]) == "0" &&
+			string(fields["devicePubKeyMod"]) == `""` && string(fields["devicePubKeyExp"]) == `""` &&
+			string(fields["rsaCert"]) == `""` && string(fields["sm2encCert"]) == `""`
+	}
 	return nil
 }
 
@@ -66,7 +80,10 @@ func sangforEncodedCertificateDigest(encoded string) []byte {
 }
 
 func verifySangforChallenge(data antiMITMAttackData) error {
-	if data.DevicePubKeyMod == "" || data.DevicePubKeyExp == "" || data.Challenge == "" || data.EncryptedChallenge == "" {
+	// The disabled format still carries a challenge and a signature.
+	// Check both over the actual wire values, including the empty fields.
+	if (!data.disabledWithoutKey && (data.DevicePubKeyMod == "" || data.DevicePubKeyExp == "")) ||
+		data.Challenge == "" || data.EncryptedChallenge == "" {
 		return fmt.Errorf("aTrust anti-MITM challenge verification failed: incomplete server data")
 	}
 
