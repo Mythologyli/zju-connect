@@ -7,12 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/dial"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
+	"github.com/mythologyli/zju-connect/internal/tcprelay"
 	"github.com/mythologyli/zju-connect/log"
 )
 
@@ -56,6 +58,7 @@ type httpProxy struct {
 	dialContext client.DialContextFunc
 	client      *http.Client
 	tunnelsMu   sync.Mutex
+	closed      bool
 	tunnels     map[*httpTunnel]struct{}
 }
 
@@ -91,18 +94,23 @@ func (p *httpProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	log.DebugPrintf("HTTP proxy request: %s %s", req.Method, req.URL.String())
+	log.DebugPrintf("HTTP proxy request: %s %s", req.Method, req.URL.Host)
 	req.RequestURI = ""
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		log.DebugPrintf("HTTP proxy upstream request failed: %s %s: %v", req.Method, req.URL.String(), err)
+		cause := err
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			cause = requestErr.Err
+		}
+		log.DebugPrintf("HTTP proxy upstream request failed: %s %s: %v", req.Method, req.URL.Host, cause)
 		w.WriteHeader(500)
 		_, _ = w.Write([]byte(err.Error() + "\n"))
 		return
 	}
 	defer resp.Body.Close()
-	log.DebugPrintf("HTTP proxy upstream response: %s %s: %s", req.Method, req.URL.String(), resp.Status)
+	log.DebugPrintf("HTTP proxy upstream response: %s %s: %s", req.Method, req.URL.Host, resp.Status)
 
 	hdr := w.Header()
 	for k, v := range resp.Header {
@@ -113,10 +121,10 @@ func (p *httpProxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	written, err := io.Copy(w, resp.Body)
 	if err != nil {
-		log.DebugPrintf("HTTP proxy response relay failed after %d bytes: %s %s: %v", written, req.Method, req.URL.String(), err)
+		log.DebugPrintf("HTTP proxy response relay failed after %d bytes: %s %s: %v", written, req.Method, req.URL.Host, err)
 		return
 	}
-	log.DebugPrintf("HTTP proxy response relayed: %s %s: %d bytes", req.Method, req.URL.String(), written)
+	log.DebugPrintf("HTTP proxy response relayed: %s %s: %d bytes", req.Method, req.URL.Host, written)
 }
 
 func (p *httpProxy) handleConnect(w http.ResponseWriter, req *http.Request) {
@@ -144,10 +152,12 @@ func (p *httpProxy) handleConnect(w http.ResponseWriter, req *http.Request) {
 	}
 
 	tunnel := &httpTunnel{client: clientConn, target: targetConn}
-	p.registerTunnel(tunnel)
-	defer p.unregisterTunnel(tunnel)
 	defer clientConn.Close()
 	defer targetConn.Close()
+	if !p.registerTunnel(tunnel) {
+		return
+	}
+	defer p.unregisterTunnel(tunnel)
 
 	if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
@@ -158,31 +168,17 @@ func (p *httpProxy) handleConnect(w http.ResponseWriter, req *http.Request) {
 	}
 	log.DebugPrintf("HTTP proxy CONNECT established: %s", req.Host)
 
-	relayDone := make(chan struct{}, 2)
-	go relayHTTPConnect(targetConn, buffered, req.Host, "upstream", relayDone)
-	go relayHTTPConnect(clientConn, targetConn, req.Host, "downstream", relayDone)
-	<-relayDone
-	_ = clientConn.Close()
-	_ = targetConn.Close()
-	<-relayDone
+	tcprelay.Relay(clientConn, targetConn, buffered.Reader)
 }
 
-func relayHTTPConnect(dst net.Conn, src io.Reader, host, direction string, done chan<- struct{}) {
-	written, err := io.Copy(dst, src)
-	log.DebugPrintf("HTTP proxy CONNECT %s relay ended: %s: %d bytes: %v", direction, host, written, err)
-	if conn, ok := dst.(interface{ CloseWrite() error }); ok {
-		_ = conn.CloseWrite()
-	}
-	if conn, ok := src.(interface{ CloseRead() error }); ok {
-		_ = conn.CloseRead()
-	}
-	done <- struct{}{}
-}
-
-func (p *httpProxy) registerTunnel(tunnel *httpTunnel) {
+func (p *httpProxy) registerTunnel(tunnel *httpTunnel) bool {
 	p.tunnelsMu.Lock()
+	defer p.tunnelsMu.Unlock()
+	if p.closed {
+		return false
+	}
 	p.tunnels[tunnel] = struct{}{}
-	p.tunnelsMu.Unlock()
+	return true
 }
 
 func (p *httpProxy) unregisterTunnel(tunnel *httpTunnel) {
@@ -193,6 +189,7 @@ func (p *httpProxy) unregisterTunnel(tunnel *httpTunnel) {
 
 func (p *httpProxy) closeTunnels() {
 	p.tunnelsMu.Lock()
+	p.closed = true
 	tunnels := make([]*httpTunnel, 0, len(p.tunnels))
 	for tunnel := range p.tunnels {
 		tunnels = append(tunnels, tunnel)
@@ -219,29 +216,38 @@ func newHTTPServer(bindAddr string, handler http.Handler) *http.Server {
 	}
 }
 
-func ServeHTTP(bindAddr string, dialer *dial.Dialer) {
+func ServeHTTP(bindAddr string, dialer *dial.Dialer) error {
 	proxy := newHTTPProxy(dialer)
+	defer proxy.close()
+	lifetime, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
 
 	log.Printf("HTTP server listening on %s", bindAddr)
 
 	server := newHTTPServer(bindAddr, proxy)
+	server.BaseContext = func(net.Listener) context.Context { return lifetime }
 
-	hook_func.RegisterTerminalFunc("CloseHTTPListener", func(ctx context.Context) error {
+	if !hook_func.RegisterTerminalFunc("CloseHTTPListener", func(ctx context.Context) error {
 		log.Println("Closing HTTP listener...")
+		cancelRequests()
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		defer proxy.close()
+		proxy.close()
 		if err := server.Shutdown(ctx); err != nil {
+			_ = server.Close()
 			return fmt.Errorf("close HTTP listener failed: %w", err)
 		}
 		return nil
-	})
+	}) {
+		return nil
+	}
 
 	if err := server.ListenAndServe(); err != nil {
 		if errors.Is(err, http.ErrServerClosed) {
 			log.Println("HTTP server closed")
 		} else {
-			log.Println("HTTP listen failed: " + err.Error())
+			return err
 		}
 	}
+	return nil
 }

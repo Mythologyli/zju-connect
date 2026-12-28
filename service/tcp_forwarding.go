@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
+	"github.com/mythologyli/zju-connect/internal/tcprelay"
 	"github.com/mythologyli/zju-connect/log"
 )
 
@@ -22,46 +22,42 @@ func handleTCPForwardingRequest(dialContext client.DialContextFunc, conn net.Con
 		return
 	}
 
-	go copyIO(conn, proxy)
-	go copyIO(proxy, conn)
+	tcprelay.Relay(conn, proxy, conn)
 }
 
-func copyIO(src, dest net.Conn) {
-	defer func(src net.Conn) {
-		_ = src.Close()
-	}(src)
-	defer func(dest net.Conn) {
-		_ = dest.Close()
-	}(dest)
-	_, _ = io.Copy(src, dest)
-}
-
-func ServeTCPForwarding(dialContext client.DialContextFunc, bindAddress string, remoteAddress string) {
+func ServeTCPForwarding(dialContext client.DialContextFunc, bindAddress string, remoteAddress string) error {
 	ln, err := net.Listen("tcp", bindAddress)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
 	log.Printf("TCP port forwarding: %s -> %s", bindAddress, remoteAddress)
 
-	hook_func.RegisterTerminalFunc("CloseTCPForwardingPort", func(ctx context.Context) error {
+	lifetime, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer ln.Close()
+	dialContext = serviceDial(lifetime, dialContext)
+	if !hook_func.RegisterTerminalFunc("CloseTCPForwardingPort", func(ctx context.Context) error {
+		cancel()
 		log.Println("Closing TCP forwarding port...")
 		if err := ln.Close(); err != nil {
 			return fmt.Errorf("close TCP forwarding listener failed: %w", err)
 		}
 		return nil
-	})
+	}) {
+		return nil
+	}
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				log.Println("TCP forwarding port closed")
-				return
+				return nil
 			}
-			panic(err)
+			return err
 		}
 
-		go handleTCPForwardingRequest(dialContext, conn, remoteAddress)
+		go handleTCPForwardingRequest(dialContext, manageConn(lifetime, conn), remoteAddress)
 	}
 }
