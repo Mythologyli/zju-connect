@@ -83,3 +83,30 @@ func TestPswImplPreservesCaptchaChallenge(t *testing.T) {
 		t.Fatalf("expected captcha challenge, got flag=%d err=%v", graphCheckCodeEnable, err)
 	}
 }
+
+func TestPasswordRetainsSecondarySMSMode(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, id string
+		mode     smsMode
+	}{{"legacy", "", smsWithoutAuthID}, {"identified", "sms-id", smsWithAuthID}} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"code":0,"data":{"ticket":"ticket","nextService":"auth/sms","nextServiceList":[{"authType":"auth/sms","authId":%q}]}}`, tc.id)
+			}))
+			defer server.Close()
+			session := newTLSTestSession(server)
+			session.pubKey, session.pubKeyExp = key.N.Text(16), strconv.Itoa(key.E)
+			if _, err := session.pswImpl("user", "password", "domain", ""); err != nil {
+				t.Fatal(err)
+			}
+			want := authStep{Service: "auth/sms", AuthID: tc.id, SMSMode: tc.mode}
+			if session.nextStep != want {
+				t.Fatalf("got %+v, want %+v", session.nextStep, want)
+			}
+		})
+	}
+}

@@ -85,11 +85,14 @@ func (s *Session) sendSms(phone, loginDomain, graphCheckCode string) (int, error
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received sendSms: %s", string(body))
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return 0, err
+	}
+	log.DebugPrintf("Received sendSms: %d bytes", len(body))
 
 	var re struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
 			Tips                 string `json:"tips"`
@@ -101,12 +104,15 @@ func (s *Session) sendSms(phone, loginDomain, graphCheckCode string) (int, error
 	if err != nil {
 		return 0, err
 	}
-	log.DebugPrintf("Parsed sendSms: %+v", re)
-	if re.Code != 0 {
+
+	if re.Code == nil {
+		return 0, fmt.Errorf("sendSms response missing code")
+	}
+	if *re.Code != 0 {
 		if re.Data.GraphCheckCodeEnable == 1 {
 			return re.Data.GraphCheckCodeEnable, nil
 		}
-		return 0, fmt.Errorf("sendSms failed with code %d: %s", re.Code, re.Message)
+		return 0, fmt.Errorf("sendSms failed with code %d: %s", *re.Code, re.Message)
 	}
 
 	return re.Data.GraphCheckCodeEnable, nil
@@ -140,33 +146,40 @@ func (s *Session) smsCheckCodeImpl(code, phone, loginDomain, graphCheckCode stri
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received smsCheckCode: %s", string(body))
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return 0, err
+	}
+	log.DebugPrintf("Received smsCheckCode: %d bytes", len(body))
 
 	var re struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
-			Ticket               string `json:"ticket"`
-			GraphCheckCodeEnable int    `json:"graphCheckCodeEnable"`
+			authStepData
+			loginTicket
+			GraphCheckCodeEnable int `json:"graphCheckCodeEnable"`
 		} `json:"data"`
 	}
 	err = json.Unmarshal(body, &re)
 	if err != nil {
 		return 0, err
 	}
-	if re.Code != 0 {
+	if re.Code == nil {
+		return 0, fmt.Errorf("smsCheckCodeImpl response missing code")
+	}
+	if *re.Code != 0 {
 		if re.Data.GraphCheckCodeEnable == 1 {
 			return re.Data.GraphCheckCodeEnable, nil
 		}
-		return 0, fmt.Errorf("SMS authentication failed with code %d: %s", re.Code, re.Message)
+		return 0, fmt.Errorf("SMS authentication failed with code %d: %s", *re.Code, re.Message)
 	}
-	log.DebugPrintf("Parsed smsCheckCode: %+v", re)
 
 	if re.Data.Ticket == "" && re.Data.GraphCheckCodeEnable == 0 {
 		return 0, fmt.Errorf("SMS authentication succeeded without a ticket")
 	}
-	s.ticket = re.Data.Ticket
+	s.ticket, s.loginEnv = re.Data.Ticket, re.Data.Env
+	s.nextStep = authStepFromData(re.Data.authStepData)
 
 	return re.Data.GraphCheckCodeEnable, nil
 }

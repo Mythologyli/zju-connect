@@ -399,6 +399,7 @@ type authServiceInfo struct {
 }
 
 type authStepData struct {
+	SubType         string            `json:"subType"`
 	NextService     string            `json:"nextService"`
 	NextServiceList []authServiceInfo `json:"nextServiceList"`
 }
@@ -424,7 +425,11 @@ func authStepFromData(data authStepData) authStep {
 		selected = &data.NextServiceList[0]
 	}
 
+	subtype := data.SubType
 	if selected != nil {
+		if selected.SubType != "" && (selected.AuthType == "" || selected.AuthType == "auth/token") {
+			subtype = selected.SubType
+		}
 		step.AuthID = selected.AuthID
 		switch step.Service {
 		case "":
@@ -433,14 +438,14 @@ func authStepFromData(data authStepData) authStep {
 			switch selected.AuthType {
 			case "auth/totp", "auth/radius", "auth/challenge":
 				step.Service = selected.AuthType
-			case "auth/token":
-				if selected.SubType == "totp" {
-					step.Service = "auth/totp"
-				}
+
 			}
 		}
 	}
 
+	if step.Service == "auth/token" && subtype == "totp" {
+		step.Service = "auth/totp"
+	}
 	if step.Service == "auth/sendSms" {
 		step.Service = "auth/sms"
 	}
@@ -478,11 +483,14 @@ func (s *Session) authCheck() (authStep, error) {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received auth check: %s", string(body))
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return authStep{}, err
+	}
+	log.DebugPrintf("Received auth check: %d bytes", len(body))
 
 	var ac struct {
-		Code    int          `json:"code"`
+		Code    *int         `json:"code"`
 		Message string       `json:"message"`
 		Data    authStepData `json:"data"`
 	}
@@ -490,10 +498,12 @@ func (s *Session) authCheck() (authStep, error) {
 	if err != nil {
 		return authStep{}, err
 	}
-	log.DebugPrintf("Parsed auth check: %+v", ac)
 
-	if ac.Code != 0 {
-		return authStep{}, fmt.Errorf("authCheck failed with code %d: %s", ac.Code, ac.Message)
+	if ac.Code == nil {
+		return authStep{}, fmt.Errorf("authCheck response missing code")
+	}
+	if *ac.Code != 0 {
+		return authStep{}, fmt.Errorf("authCheck failed with code %d: %s", *ac.Code, ac.Message)
 	}
 
 	return authStepFromData(ac.Data), nil
@@ -519,10 +529,13 @@ func (s *Session) phoneNumber(authID string) ([]string, error) {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return nil, err
+	}
 
 	var re struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
 			PhoneNumber         json.RawMessage `json:"phoneNumber"`
@@ -532,16 +545,22 @@ func (s *Session) phoneNumber(authID string) ([]string, error) {
 	if err := json.Unmarshal(body, &re); err != nil {
 		return nil, err
 	}
-	if re.Code != 0 {
-		return nil, fmt.Errorf("phoneNumber failed with code %d: %s", re.Code, re.Message)
+	if re.Code == nil {
+		return nil, fmt.Errorf("phoneNumber response missing code")
+	}
+	if *re.Code != 0 {
+		return nil, fmt.Errorf("phoneNumber failed with code %d: %s", *re.Code, re.Message)
 	}
 
 	phoneNumbers, err := parsePhoneNumbers(re.Data.PhoneNumber)
 	if err != nil {
 		return nil, err
 	}
-	if len(phoneNumbers) == 0 && re.Data.MaskIdentifierValue != "" {
+	if len(phoneNumbers) == 0 && strings.TrimSpace(re.Data.MaskIdentifierValue) != "" {
 		phoneNumbers = append(phoneNumbers, re.Data.MaskIdentifierValue)
+	}
+	if len(phoneNumbers) == 0 {
+		return nil, fmt.Errorf("no phone number configured for SMS authentication")
 	}
 	return phoneNumbers, nil
 }
@@ -557,14 +576,20 @@ func parsePhoneNumbers(raw json.RawMessage) ([]string, error) {
 		if err := json.Unmarshal(raw, &phoneNumbers); err != nil {
 			return nil, fmt.Errorf("parse phoneNumber list: %w", err)
 		}
-		return phoneNumbers, nil
+		nonempty := phoneNumbers[:0]
+		for _, number := range phoneNumbers {
+			if strings.TrimSpace(number) != "" {
+				nonempty = append(nonempty, number)
+			}
+		}
+		return nonempty, nil
 	}
 
 	var phoneNumber string
 	if err := json.Unmarshal(raw, &phoneNumber); err != nil {
 		return nil, fmt.Errorf("parse phoneNumber: %w", err)
 	}
-	if phoneNumber == "" {
+	if strings.TrimSpace(phoneNumber) == "" {
 		return nil, nil
 	}
 	return []string{phoneNumber}, nil
@@ -601,11 +626,14 @@ func (s *Session) authSms(step authStep) error {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received send sms: %s", string(body))
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return err
+	}
+	log.DebugPrintf("Received send sms: %d bytes", len(body))
 
 	var re struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
 			Tips string `json:"tips"`
@@ -615,11 +643,13 @@ func (s *Session) authSms(step authStep) error {
 	if err != nil {
 		return err
 	}
-	log.DebugPrintf("Parsed send sms: %+v", re)
 
-	if re.Code != 0 && re.Code != 75500401 {
-		log.Printf("authSms failed with code %d: %s", re.Code, re.Message)
-		return fmt.Errorf("authSms failed with code %d: %s", re.Code, re.Message)
+	if re.Code == nil {
+		return fmt.Errorf("authSms response missing code")
+	}
+	if *re.Code != 0 && *re.Code != 75500401 {
+		log.Printf("authSms failed with code %d: %s", *re.Code, re.Message)
+		return fmt.Errorf("authSms failed with code %d: %s", *re.Code, re.Message)
 	}
 
 	log.Printf("%s: %s", re.Message, re.Data.Tips)
@@ -690,11 +720,14 @@ func (s *Session) secondarySMSCheckCodeImpl(step authStep, code string, skipSeco
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received sms check: %s", string(body))
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return authStep{}, err
+	}
+	log.DebugPrintf("Received sms check: %d bytes", len(body))
 
 	var re struct {
-		Code    int          `json:"code"`
+		Code    *int         `json:"code"`
 		Message string       `json:"message"`
 		Data    authStepData `json:"data"`
 	}
@@ -702,11 +735,13 @@ func (s *Session) secondarySMSCheckCodeImpl(step authStep, code string, skipSeco
 	if err != nil {
 		return authStep{}, err
 	}
-	log.DebugPrintf("Parsed sms check: %+v", re)
 
-	if re.Code != 0 {
-		log.Printf("smsCheckCode failed with code %d: %s", re.Code, string(body))
-		return authStep{}, fmt.Errorf("smsCheckCode failed with code %d: %s", re.Code, re.Message)
+	if re.Code == nil {
+		return authStep{}, fmt.Errorf("secondarySMSCheckCodeImpl response missing code")
+	}
+	if *re.Code != 0 {
+		log.Printf("smsCheckCode failed with code %d", *re.Code)
+		return authStep{}, fmt.Errorf("smsCheckCode failed with code %d: %s", *re.Code, re.Message)
 	}
 
 	return authStepFromData(re.Data), nil
@@ -728,11 +763,17 @@ func (s *Session) onlineInfo() (string, error) {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received online info: %s", string(body))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", ErrSessionInvalid
+	}
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return "", err
+	}
+	log.DebugPrintf("Received online info: %d bytes", len(body))
 
 	var re struct {
-		Code int `json:"code"`
+		Code *int `json:"code"`
 		Data struct {
 			Username string `json:"username"`
 		}
@@ -742,11 +783,16 @@ func (s *Session) onlineInfo() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	log.DebugPrintf("Parsed online info: %+v", re)
 
-	if re.Code != 0 {
-		log.Printf("onlineInfo failed with code %d: %s", re.Code, string(body))
-		return "", fmt.Errorf("onlineInfo failed with code %d", re.Code)
+	if re.Code == nil {
+		return "", fmt.Errorf("onlineInfo response missing code")
+	}
+	if *re.Code == codeSessionTimeout || *re.Code == codeSessionInvalid {
+		return "", ErrSessionInvalid
+	}
+	if *re.Code != 0 {
+		log.Printf("onlineInfo failed with code %d", *re.Code)
+		return "", fmt.Errorf("onlineInfo failed with code %d", *re.Code)
 	}
 
 	return re.Data.Username, nil
@@ -841,41 +887,81 @@ func (s *Session) checkCode() ([]byte, error) {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return nil, err
+	}
+	contentType := http.DetectContentType(body)
+	if !strings.HasPrefix(contentType, "image/") {
+		return nil, fmt.Errorf("invalid captcha image: detected %s", contentType)
+	}
+	switch contentType {
+	case "image/png", "image/jpeg", "image/gif":
+		if _, _, err := decodeImageSize(body); err != nil {
+			return nil, fmt.Errorf("invalid captcha image: %w", err)
+		}
+	}
 	log.DebugPrintf("Received check code image: %d bytes", len(body))
 
 	return body, nil
 }
 
-func parsePortalTicketFromRedirect(redirectLocation, baseHost string) (string, error) {
+// CAS and OAuth return to the configured HTTPS controller. Validate the
+// origin before attaching any of the session's authentication headers.
+func (s *Session) portalCallback(callback string, validate func(*url.URL) error) error {
+	req, err := http.NewRequest(http.MethodGet, callback, nil)
+	if err != nil || req.URL.Scheme != "https" || req.URL.User != nil || !sameControllerHost(req.URL.Host, s.baseHost) {
+		return errors.New("invalid aTrust controller callback URL")
+	}
+	if err := validate(req.URL); err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("x-csrf-token", s.csrfToken)
+	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	resp, err := s.request(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		return fmt.Errorf("invalid callback status code: %d", resp.StatusCode)
+	}
+	ticket, err := parsePortalTicketFromRedirect(resp.Header.Get("Location"), s.baseHost)
+	if err != nil {
+		return err
+	}
+	s.ticket, s.loginEnv = ticket.Ticket, ticket.Env
+	return nil
+}
+
+func parsePortalTicketFromRedirect(redirectLocation, baseHost string) (loginTicket, error) {
 	redirectURL, err := url.Parse(redirectLocation)
 	if err != nil {
-		return "", err
+		return loginTicket{}, errors.New("invalid portal redirect URL")
 	}
-	log.DebugPrintf("Received redirect: %s", redirectURL.String())
+	log.DebugPrintf("Received redirect to host %s", redirectURL.Hostname())
 	if redirectURL.Scheme != "https" {
-		return "", fmt.Errorf("invalid redirect url: scheme not https")
+		return loginTicket{}, fmt.Errorf("invalid redirect url: scheme not https")
 	}
-	if redirectURL.Host != baseHost {
-		return "", fmt.Errorf("invalid redirect url: host not match")
+	if redirectURL.User != nil || !sameControllerHost(redirectURL.Host, baseHost) {
+		return loginTicket{}, fmt.Errorf("invalid redirect url: host not match")
 	}
 	if redirectURL.Path != "/portal/shortcut.html" {
-		return "", fmt.Errorf("invalid redirect url: path not match")
+		return loginTicket{}, fmt.Errorf("invalid redirect url: path not match")
 	}
 	queries := redirectURL.Query()
 	if queries.Get("data") == "" {
-		return "", fmt.Errorf("invalid redirect url: data not found")
+		return loginTicket{}, fmt.Errorf("invalid redirect url: data not found")
 	}
 
-	var tk struct {
-		Ticket string `json:"ticket"`
-	}
+	var tk loginTicket
 	if err := json.Unmarshal([]byte(queries.Get("data")), &tk); err != nil {
-		return "", err
+		return loginTicket{}, errors.New("invalid portal login data")
 	}
-	log.DebugPrintf("Parsed portal data: %+v", tk)
+
 	if tk.Ticket == "" {
-		return "", fmt.Errorf("invalid portal data: ticket not found")
+		return loginTicket{}, fmt.Errorf("invalid portal data: ticket not found")
 	}
-	return tk.Ticket, nil
+	return tk, nil
 }

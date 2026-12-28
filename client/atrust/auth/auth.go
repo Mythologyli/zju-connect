@@ -143,7 +143,8 @@ type Session struct {
 	pubKeyExp      string
 	antiReplayRand string
 	ticket         string
-	nextService    string
+	loginEnv       loginEnvironment
+	nextStep       authStep
 
 	response         map[string]json.RawMessage
 	challengeHandler authchallenge.Handler
@@ -303,7 +304,7 @@ func (s *Session) withGraphCheckCode(process func(string) (int, error), graphCod
 			return fmt.Errorf("encode aTrust captcha response: %w", err)
 		}
 
-		log.DebugPrintf("graphCheckCode submitted: %s", graphCheckCode)
+		log.DebugPrintf("graphCheckCode submitted")
 
 		graphCheckCodeEnable, err = process(graphCheckCode)
 		if err != nil {
@@ -328,14 +329,25 @@ func (s *Session) GetAuthInfoList() ([]AuthInfo, error) {
 	return list, err
 }
 
+// UnsupportedAuthStepError identifies a required gateway step the client cannot complete.
+type UnsupportedAuthStepError struct {
+	Service string
+	Reason  string
+}
+
+func (e *UnsupportedAuthStepError) Error() string {
+	return fmt.Sprintf("unsupported next authentication service %q: %s", e.Service, e.Reason)
+}
+
 func (s *Session) continueAuth(step authStep) error {
-	for attempt := 0; attempt < maxAuthSteps; attempt++ {
+	for attempt := 0; step.Service != ""; attempt++ {
+		if attempt == maxAuthSteps {
+			return fmt.Errorf("authentication chain exceeded %d steps", maxAuthSteps)
+		}
 		log.DebugPrintf("Continue authentication: service=%s smsMode=%d", step.Service, step.SMSMode)
 
 		var err error
 		switch step.Service {
-		case "":
-			return nil
 		case "auth/authCheck":
 			step, err = s.authCheck()
 		case "auth/sms":
@@ -357,14 +369,21 @@ func (s *Session) continueAuth(step authStep) error {
 		case "auth/token":
 			return fmt.Errorf("token authentication type is missing")
 		default:
-			return fmt.Errorf("unsupported next authentication service: %s", step.Service)
+			reason := "the client has no handler for this gateway step"
+			switch step.Service {
+			case "auth/modifyPwd":
+				reason = "the gateway requires a password change, which this client cannot complete"
+			case "auth/sangforId":
+				reason = "the gateway requires Sangfor ID authentication, which this client cannot complete"
+			}
+			return &UnsupportedAuthStepError{Service: step.Service, Reason: reason}
 		}
 		if err != nil {
 			return err
 		}
 	}
 
-	return fmt.Errorf("authentication chain exceeded %d steps", maxAuthSteps)
+	return nil
 }
 
 func (s *Session) completeSMS(step authStep) (authStep, error) {
@@ -447,21 +466,24 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	}
 
 	log.Printf("Starting login with auth type: %s, login domain: %s", method.AuthType(), method.LoginDomain())
+	s.nextStep = authStep{}
+	s.ticket, s.loginEnv = "", loginEnvironment{}
 	err = method.login(s, *foundAuthInfo)
 	if err != nil {
 		return LoginResult{}, err
 	}
 
 	err = s.reportEnv()
+	s.ticket, s.loginEnv = "", loginEnvironment{}
 	if err != nil {
 		return LoginResult{}, err
 	}
 
-	nextService := s.nextService
-	if nextService == "" {
-		nextService = "auth/authCheck"
+	step := s.nextStep
+	if step.Service == "" {
+		step.Service = "auth/authCheck"
 	}
-	err = s.continueAuth(authStep{Service: nextService})
+	err = s.continueAuth(step)
 	if err != nil {
 		return LoginResult{}, err
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -14,7 +13,7 @@ import (
 )
 
 type tokenResponse struct {
-	Code    int          `json:"code"`
+	Code    *int         `json:"code"`
 	Message string       `json:"message"`
 	Data    authStepData `json:"data"`
 }
@@ -123,18 +122,21 @@ func (s *Session) submitTokenAt(service string, payload map[string]interface{}) 
 		return authStep{}, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readOKResponse(resp)
 	if err != nil {
 		return authStep{}, err
 	}
-	log.DebugPrintf("Received token authentication: %s", string(body))
+	log.DebugPrintf("Received token authentication: %d bytes", len(body))
 
 	var result tokenResponse
 	if err := json.Unmarshal(body, &result); err != nil {
 		return authStep{}, err
 	}
-	if result.Code != 0 {
-		return authStep{}, fmt.Errorf("token authentication failed with code %d: %s", result.Code, result.Message)
+	if result.Code == nil {
+		return authStep{}, fmt.Errorf("submitTokenAt response missing code")
+	}
+	if *result.Code != 0 {
+		return authStep{}, fmt.Errorf("token authentication failed with code %d: %s", *result.Code, result.Message)
 	}
 	return authStepFromData(result.Data), nil
 }
@@ -155,18 +157,21 @@ func (s *Session) accessCheck() (authStep, error) {
 		return authStep{}, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readOKResponse(resp)
 	if err != nil {
 		return authStep{}, err
 	}
-	log.DebugPrintf("Received access check: %s", string(body))
+	log.DebugPrintf("Received access check: %d bytes", len(body))
 
 	var result tokenResponse
 	if err := json.Unmarshal(body, &result); err != nil {
 		return authStep{}, err
 	}
-	if result.Code != 0 {
-		return authStep{}, fmt.Errorf("accessCheck failed with code %d: %s", result.Code, result.Message)
+	if result.Code == nil {
+		return authStep{}, fmt.Errorf("accessCheck response missing code")
+	}
+	if *result.Code != 0 {
+		return authStep{}, fmt.Errorf("accessCheck failed with code %d: %s", *result.Code, result.Message)
 	}
 	return authStepFromData(result.Data), nil
 }

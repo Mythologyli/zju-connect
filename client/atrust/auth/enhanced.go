@@ -52,18 +52,21 @@ func (s *Session) requestAuthStep(method string, step authStep, body []byte) (au
 		return authStep{}, err
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := readOKResponse(resp)
 	if err != nil {
 		return authStep{}, err
 	}
-	log.DebugPrintf("Received %s: %s", step.Service, string(responseBody))
+	log.DebugPrintf("Received %s: %d bytes", step.Service, len(responseBody))
 
 	var result tokenResponse
 	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return authStep{}, err
 	}
-	if result.Code != 0 {
-		return authStep{}, fmt.Errorf("%s failed with code %d: %s", step.Service, result.Code, result.Message)
+	if result.Code == nil {
+		return authStep{}, fmt.Errorf("requestAuthStep response missing code")
+	}
+	if *result.Code != 0 {
+		return authStep{}, fmt.Errorf("%s failed with code %d: %s", step.Service, *result.Code, result.Message)
 	}
 	return authStepFromData(result.Data), nil
 }
