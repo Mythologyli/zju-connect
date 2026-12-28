@@ -5,11 +5,14 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
 
+	"github.com/mythologyli/zju-connect/client/atrust/auth"
 	"github.com/mythologyli/zju-connect/log"
 )
 
@@ -19,8 +22,11 @@ func parseIPAuthResponse(data []byte) error {
 		return fmt.Errorf("failed to parse IP tunnel auth response: %w", err)
 	}
 	if response.Code != 0 {
-		if response.Code == 10000004 || response.Code == 75500002 {
-			log.Fatalf("IP tunnel: aTrust session is invalid (code %d): %s", response.Code, response.Message)
+		if response.Code == 10000004 {
+			return fmt.Errorf("IP tunnel auth (code %d): %s: %w", response.Code, response.Message, os.ErrPermission)
+		}
+		if response.Code == 75500002 {
+			return fmt.Errorf("IP tunnel auth (code %d): %s: %w", response.Code, response.Message, auth.ErrSessionInvalid)
 		}
 		return fmt.Errorf("IP tunnel authentication failed (code %d): %s", response.Code, response.Message)
 	}

@@ -40,6 +40,7 @@ type ClientOptions struct {
 }
 
 type SetupOptions struct {
+	TCPOnly                  bool
 	ServerAddress            string
 	ServerPort               int
 	LoginMethod              auth.LoginMethod
@@ -50,6 +51,8 @@ type SetupOptions struct {
 	ChallengeHandler         authchallenge.Handler
 	SessionRefreshInterval   time.Duration
 	SaveClientData           func([]byte) error
+	// OnSecurityEvent receives synchronous notices. It must not block or call Close.
+	OnSecurityEvent func(auth.SecurityEvent)
 }
 
 type Client struct {
@@ -60,9 +63,10 @@ type Client struct {
 	ConnectionID string
 	SignKey      string
 
-	sessionMu   sync.RWMutex
-	sessionErr  error
-	refreshDone chan struct{}
+	sessionMu      sync.RWMutex
+	sessionErr     error
+	refreshDone    chan struct{}
+	sessionFailure chan error
 
 	serverAddress   string
 	ipResources     []client.IPResource
@@ -78,8 +82,9 @@ type Client struct {
 	BestNodes        map[string]string
 	BestNodesRWMutex sync.RWMutex
 
-	ipMu sync.RWMutex
-	ip   net.IP // Client IP
+	ipChanged chan struct{}
+	ipMu      sync.RWMutex
+	ip        net.IP // Client IP
 
 	ipUpdateMu      sync.RWMutex
 	ipUpdateHandler func(net.IP) error
@@ -87,6 +92,9 @@ type Client struct {
 	l3Tunnel   *L3Tunnel
 	l3TunnelMu sync.Mutex
 
+	setupMu          sync.Mutex
+	workerMu         sync.Mutex
+	nodeDone         chan struct{}
 	lifecycleCtx     context.Context
 	lifecycleCancel  context.CancelFunc
 	closeOnce        sync.Once
@@ -105,8 +113,10 @@ func NewClient(options ClientOptions) *Client {
 		SignKey:         options.Session.SignKey,
 		underlayDialer:  options.UnderlayDialer,
 		tlsKeyLogWriter: options.TLSKeyLogWriter,
+		rootCAs:         options.RootCAs,
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
+		sessionFailure:  make(chan error, 1),
 	}
 }
 
@@ -117,16 +127,29 @@ func (c *Client) canResume(resourceData []byte) bool {
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		c.lifecycleCancel()
-		if c.refreshDone != nil {
-			<-c.refreshDone
+		c.workerMu.Lock()
+		nodeDone := c.nodeDone
+		c.workerMu.Unlock()
+		if nodeDone != nil {
+			<-nodeDone
 		}
-		c.l3TunnelMu.Lock()
-		tunnel := c.l3Tunnel
-		c.l3TunnelMu.Unlock()
-		if tunnel != nil {
-			tunnel.Close()
+		c.sessionMu.RLock()
+		done := c.refreshDone
+		c.sessionMu.RUnlock()
+		if done != nil {
+			<-done
 		}
+		c.closeL3()
 	})
+}
+
+func (c *Client) closeL3() {
+	c.l3TunnelMu.Lock()
+	tunnel := c.l3Tunnel
+	c.l3TunnelMu.Unlock()
+	if tunnel != nil {
+		tunnel.Close()
+	}
 }
 
 func (c *Client) IP() (net.IP, error) {
@@ -142,7 +165,23 @@ func (c *Client) IP() (net.IP, error) {
 func (c *Client) setIP(ip net.IP) {
 	c.ipMu.Lock()
 	c.ip = append(net.IP(nil), ip...)
+	if c.ipChanged != nil {
+		select {
+		case c.ipChanged <- struct{}{}:
+		default:
+		}
+	}
 	c.ipMu.Unlock()
+}
+
+// IPChanges wakes the virtual-IP DNS listener after an address has been applied.
+func (c *Client) IPChanges() <-chan struct{} {
+	c.ipMu.Lock()
+	defer c.ipMu.Unlock()
+	if c.ipChanged == nil {
+		c.ipChanged = make(chan struct{}, 1)
+	}
+	return c.ipChanged
 }
 
 func (c *Client) SetIPUpdateHandler(handler func(net.IP) error) {
@@ -332,6 +371,19 @@ func (c *Client) Setup(options SetupOptions) ([]byte, error) {
 }
 
 func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte, error) {
+	if !c.setupMu.TryLock() {
+		return nil, errors.New("aTrust setup already in progress")
+	}
+	defer c.setupMu.Unlock()
+	if err := c.lifecycleCtx.Err(); err != nil {
+		return nil, err
+	}
+	c.sessionMu.RLock()
+	started := c.refreshDone != nil
+	c.sessionMu.RUnlock()
+	if started {
+		return nil, errors.New("aTrust client already started")
+	}
 	setupCtx, cancelSetup := context.WithCancel(ctx)
 	defer cancelSetup()
 	stopLifecycleCancellation := context.AfterFunc(c.lifecycleCtx, cancelSetup)
@@ -351,6 +403,8 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 			return nil, err
 		}
 	}
+
+	saved := sessionMonitor{data: clientAuthData, save: options.SaveClientData}
 	if clientAuthData.DeviceID == "" && c.DeviceID != "" {
 		clientAuthData.DeviceID = c.DeviceID
 	}
@@ -360,6 +414,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 
 	authServerHost := controllerHost(options.ServerAddress, options.ServerPort)
 	sess := auth.NewSessionContext(setupCtx, authServerHost, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
+	sess.OnSecurityEvent = options.OnSecurityEvent
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(cachedManifestForHost(clientAuthData, authServerHost), serverVersionInfo, manifestErr)
 	if err != nil {
@@ -378,7 +433,8 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	log.Printf("aTrust TCP tunnel zero-RTT: %t", c.tcpTunnelZeroRTT)
 
 	resourceData := options.ResourceData
-	if c.canResume(resourceData) {
+	resumed := c.canResume(resourceData)
+	if resumed {
 		log.Println("Skipping login")
 
 		c.ConnectionID = buildConnectionID(c.DeviceID)
@@ -411,6 +467,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		})
 		if err != nil {
 			log.Println("Login error:", err)
+			saved.clearRejectedCookies(authServerHost, err)
 			return nil, err
 		}
 		c.Username = loginResult.Username
@@ -418,12 +475,14 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		resourceData, err = sess.ClientResource()
 		if err != nil {
 			log.Println("Error fetching client resource:", err)
+			saved.clearRejectedCookies(authServerHost, err)
 			return nil, err
 		}
 
 	}
 	snapshot, err := sess.Snapshot()
 	if err != nil {
+		saved.clearRejectedCookies(authServerHost, err)
 		return nil, err
 	}
 	c.setSessionSID(snapshot.SID, nil)
@@ -444,35 +503,75 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		return nil, err
 	}
 
-	err = c.getIP(setupCtx)
-	if err != nil {
-		return nil, err
+	if !options.TCPOnly {
+		err = c.getIP(setupCtx)
+		if err != nil {
+			saved.clearRejectedCookies(authServerHost, err)
+			return nil, err
+		}
+		if ip, err := c.IP(); err == nil {
+			c.underlayDialer.ExcludeIP(ip)
+		}
 	}
-	c.underlayDialer.ExcludeIP(c.ip)
-
 	if err := setupCtx.Err(); err != nil {
 		return nil, err
 	}
-	l3Tunnel, err := NewL3Tunnel(c)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create L3 tunnel: %v", err)
-	}
-	c.l3TunnelMu.Lock()
-	c.l3Tunnel = l3Tunnel
-	c.l3TunnelMu.Unlock()
 	if options.SaveClientData != nil {
 		if err := options.SaveClientData(authData); err != nil {
 			return nil, fmt.Errorf("failed to save client data: %w", err)
 		}
 	}
-	if options.SessionRefreshInterval > 0 {
-		c.startSessionRefresh(sess.Refresh, clientAuthData, options.SaveClientData, options.SessionRefreshInterval)
+	// Commit only after all external setup calls (including persistence) succeeded.
+	// Close cancels the lifetime before synchronizing with this short startup phase.
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+	if err := setupCtx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.lifecycleCtx.Err(); err != nil {
+		return nil, err
+	}
+	if !options.TCPOnly {
+		tunnel, err := NewL3Tunnel(c)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create L3 tunnel: %w", err)
+		}
+		c.l3TunnelMu.Lock()
+		c.l3Tunnel = tunnel
+		c.l3TunnelMu.Unlock()
+	}
+	// The event channel is independent of the periodic refresh timer.
+	{
+		maintenance := sess.WithContext(c.lifecycleCtx)
+		monitor := sessionMonitor{
+			refresh: maintenance.Refresh, poll: maintenance.PollEvents, data: clientAuthData,
+			save: options.SaveClientData, interval: options.SessionRefreshInterval,
+			initialCheck: maintenance.SecurityRecheckPending(),
+		}
+		if parsedServerVersion.Data.Capacities.ReportEnv.Version != "" {
+			monitor.report = maintenance.ReportEnvironment
+			monitor.initialCheck = monitor.initialCheck || resumed
+		}
+		if err := c.startSessionMonitor(monitor); err != nil {
+			c.l3TunnelMu.Lock()
+			tunnel := c.l3Tunnel
+			c.l3Tunnel = nil
+			c.l3TunnelMu.Unlock()
+			if tunnel != nil {
+				tunnel.Close()
+			}
+			return nil, err
+		}
 	}
 
 	if options.BestNodesRefreshInterval > 0 {
-		go c.updateBestNodes(c.lifecycleCtx, options.BestNodesRefreshInterval)
+		done := make(chan struct{})
+		c.nodeDone = done
+		go func() {
+			defer close(done)
+			c.updateBestNodes(c.lifecycleCtx, options.BestNodesRefreshInterval)
+		}()
 	}
-
 	return authData, nil
 }
 
