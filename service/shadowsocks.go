@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/dial"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
 	"github.com/mythologyli/zju-connect/log"
@@ -24,6 +26,8 @@ import (
 
 const udpBufSize = 64 * 1024
 const udpTimeout = 5 * time.Minute
+const udpNATLimit = 1024
+const udpNATPeerLimit = 64
 
 func parseURL(s string) (addr, cipher, password string, err error) {
 	u, err := url.Parse(s)
@@ -39,54 +43,59 @@ func parseURL(s string) (addr, cipher, password string, err error) {
 	return
 }
 
-func ServeShadowsocks(dialer *dial.Dialer, url string) {
+func ServeShadowsocks(dialer *dial.Dialer, url string) error {
 	addr, cipher, password, err := parseURL(url)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	ciph, err := core.PickCipher(cipher, []byte{}, password)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	log.Printf("Shadowsocks server listening on %s", addr)
 
 	tcpListener, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+	defer tcpListener.Close()
 	udpPacketConn, err := net.ListenPacket("udp", addr)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
-	hook_func.RegisterTerminalFunc("CloseShadowsocksListener", func(ctx context.Context) error {
+	lifetime, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer udpPacketConn.Close()
+	stop := func() { cancel(); _ = tcpListener.Close(); _ = udpPacketConn.Close() }
+	if !hook_func.RegisterTerminalFunc("CloseShadowsocksListener", func(ctx context.Context) error {
 		log.Println("Closing Shadowsocks listener...")
-		if err := tcpListener.Close(); err != nil {
-			return fmt.Errorf("close Shadowsocks TCP listener failed: %w", err)
-		}
-		if err := udpPacketConn.Close(); err != nil {
-			return fmt.Errorf("close Shadowsocks UDP listener failed: %w", err)
-		}
+		stop()
 		return nil
-	})
-
-	go tcpRemote(tcpListener, ciph.StreamConn, dialer)
-	udpRemote(udpPacketConn, ciph.PacketConn, dialer)
+	}) {
+		return nil
+	}
+	dial := serviceDial(lifetime, dialer.Dial)
+	exited := make(chan error, 2)
+	go func() { exited <- tcpRemote(serviceListener{tcpListener, lifetime}, ciph.StreamConn, dial) }()
+	go func() { exited <- udpRemote(udpPacketConn, ciph.PacketConn, dial) }()
+	first := <-exited
+	stop()
+	return errors.Join(first, <-exited)
 }
 
-func tcpRemote(l net.Listener, shadow func(net.Conn) net.Conn, dialer *dial.Dialer) {
+func tcpRemote(l net.Listener, shadow func(net.Conn) net.Conn, dial client.DialContextFunc) error {
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				log.Println("Shadowsocks TCP server closed")
-				return
+				return nil
 			}
 
-			log.Printf("failed to accept: %v", err)
-			continue
+			return fmt.Errorf("accept Shadowsocks TCP: %w", err)
 		}
 
 		go func() {
@@ -105,7 +114,7 @@ func tcpRemote(l net.Listener, shadow func(net.Conn) net.Conn, dialer *dial.Dial
 				return
 			}
 
-			rc, err := dialer.Dial(context.Background(), "tcp", tgt.String())
+			rc, err := dial(context.Background(), "tcp", tgt.String())
 			if err != nil {
 				log.Printf("failed to connect to target: %v", err)
 				return
@@ -144,13 +153,20 @@ func relay(left, right net.Conn) error {
 }
 
 // Listen on addr for encrypted packets and basically do UDP NAT.
-func udpRemote(c net.PacketConn, shadow func(net.PacketConn) net.PacketConn, dialer *dial.Dialer) {
-	defer func(c net.PacketConn) {
-		_ = c.Close()
-	}(c)
+func udpRemote(c net.PacketConn, shadow func(net.PacketConn) net.PacketConn, dial client.DialContextFunc) error {
+	raw := c
 	c = shadow(c)
-
+	ctx, cancel := context.WithCancel(context.Background())
 	nm := newNATMap(udpTimeout)
+	senders := newUDPSendQueue(ctx)
+	defer func() {
+		cancel()
+		_ = raw.Close()
+		nm.closeAll()
+		// Only send workers can create reply workers. Drain in that order.
+		senders.wg.Wait()
+		nm.replies.Wait()
+	}()
 	buf := make([]byte, udpBufSize)
 
 	for {
@@ -158,9 +174,13 @@ func udpRemote(c net.PacketConn, shadow func(net.PacketConn) net.PacketConn, dia
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				log.Println("Shadowsocks UDP server closed")
-				return
+				return nil
 			}
 
+			var socketErr *net.OpError
+			if errors.As(err, &socketErr) && !socketErr.Temporary() && !recoverableUDPError(err) {
+				return fmt.Errorf("read Shadowsocks UDP: %w", err)
+			}
 			log.Printf("UDP remote read error: %v", err)
 			continue
 		}
@@ -171,74 +191,175 @@ func udpRemote(c net.PacketConn, shadow func(net.PacketConn) net.PacketConn, dia
 			continue
 		}
 
-		payload := buf[len(targetAddr):n]
-
-		targetConn := nm.Get(raddr.String())
-		if targetConn == nil {
-			targetConn, err = dialer.Dial(context.Background(), "udp", targetAddr.String())
-			if err != nil {
-				log.Printf("UDP remote listen error: %v", err)
-				continue
-			}
-
-			nm.Add(raddr, targetConn)
-			go func() {
-				_ = udpServerToClientCopy(c, raddr, targetConn, nm.timeout)
-				nm.Del(raddr.String())
-				targetConn.Close()
-			}()
-		}
-
-		log.Printf("[SS][UDP] %s <-> %s", raddr, targetAddr)
-		_, err = targetConn.Write(payload) // accept only UDPAddr despite the signature
-		if err != nil {
-			log.Printf("UDP remote write error: %v", err)
+		peer, ok := raddr.(*net.UDPAddr)
+		if !ok || peer == nil {
 			continue
+		}
+		// A slow dial must not block other senders.
+		// Copy the payload before the next receive reuses the buffer.
+		key := udpNATKey{peer: peer.String(), target: targetAddr.String()}
+		payload := append([]byte(nil), buf[len(targetAddr):n]...)
+		if !senders.enqueue(peer.AddrPort(), func() {
+			nm.forward(ctx, c, peer, dial, key, payload)
+		}) {
+			log.DebugPrintf("Shadowsocks UDP sender queue full for %s", key.peer)
 		}
 	}
 }
 
+type udpSendQueue struct {
+	ctx     context.Context
+	mu      sync.Mutex
+	pending map[netip.AddrPort][]func()
+	count   int
+	wg      sync.WaitGroup
+}
+
+func newUDPSendQueue(ctx context.Context) *udpSendQueue {
+	return &udpSendQueue{ctx: ctx, pending: make(map[netip.AddrPort][]func())}
+}
+
+func (q *udpSendQueue) enqueue(src netip.AddrPort, job func()) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	waiting, busy := q.pending[src]
+	if q.ctx.Err() != nil || q.count >= 4*udpForwardQueueSize || len(waiting) >= udpForwardQueueSize {
+		return false
+	}
+	q.pending[src] = append(waiting, job)
+	q.count++
+	if !busy {
+		q.wg.Go(func() { q.process(src) })
+	}
+	return true
+}
+
+func (q *udpSendQueue) process(src netip.AddrPort) {
+	for {
+		q.mu.Lock()
+		batch := q.pending[src]
+		if len(batch) == 0 {
+			delete(q.pending, src)
+			q.mu.Unlock()
+			return
+		}
+		q.pending[src] = nil
+		q.mu.Unlock()
+		for _, job := range batch {
+			job()
+		}
+		q.mu.Lock()
+		q.count -= len(batch)
+		q.mu.Unlock()
+	}
+}
+
+func (m *udpNATMap) forward(ctx context.Context, c net.PacketConn, raddr net.Addr, dial client.DialContextFunc, key udpNATKey, payload []byte) {
+	if ctx.Err() != nil {
+		return
+	}
+	targetConn := m.Get(key)
+	if targetConn == nil {
+		if !m.canAdd(key.peer) {
+			return
+		}
+		remote, err := dial(ctx, "udp", key.target)
+		if err != nil {
+			log.Printf("UDP remote listen error: %v", err)
+			return
+		}
+		targetConn = remote
+		if !m.Set(key, targetConn) {
+			_ = targetConn.Close()
+			return
+		}
+		m.replies.Go(func() {
+			_ = udpServerToClientCopy(c, raddr, targetConn, m.timeout)
+			m.delIf(key, targetConn)
+			_ = targetConn.Close()
+		})
+	}
+	log.Printf("[SS][UDP] %s <-> %s", raddr, key.target)
+	if _, err := targetConn.Write(payload); err != nil {
+		log.Printf("UDP remote write error: %v", err)
+	}
+}
+
+type udpNATKey struct{ peer, target string }
+
 // Packet NAT table
 type udpNATMap struct {
 	sync.RWMutex
-	m       map[string]net.Conn
+	replies sync.WaitGroup
+	m       map[udpNATKey]net.Conn
+	perPeer map[string]int
 	timeout time.Duration
 }
 
 func newNATMap(timeout time.Duration) *udpNATMap {
 	m := &udpNATMap{}
-	m.m = make(map[string]net.Conn)
+	m.m = make(map[udpNATKey]net.Conn)
+	m.perPeer = make(map[string]int)
 	m.timeout = timeout
 	return m
 }
 
-func (m *udpNATMap) Get(key string) net.Conn {
+func (m *udpNATMap) Get(key udpNATKey) net.Conn {
 	m.RLock()
 	defer m.RUnlock()
 	return m.m[key]
 }
 
-func (m *udpNATMap) Set(key string, targetConn net.Conn) {
+func (m *udpNATMap) canAdd(peer string) bool {
+	m.RLock()
+	defer m.RUnlock()
+	return m.m != nil && len(m.m) < udpNATLimit && m.perPeer[peer] < udpNATPeerLimit
+}
+
+func (m *udpNATMap) closeAll() {
+	m.Lock()
+	conns := m.m
+	m.m = nil
+	m.perPeer = nil
+	m.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+func (m *udpNATMap) Set(key udpNATKey, targetConn net.Conn) bool {
 	m.Lock()
 	defer m.Unlock()
 
+	if m.m == nil || m.m[key] != nil || len(m.m) >= udpNATLimit || m.perPeer[key.peer] >= udpNATPeerLimit {
+		return false
+	}
 	m.m[key] = targetConn
+	m.perPeer[key.peer]++
+	return true
 }
 
-func (m *udpNATMap) Del(key string) net.Conn {
+func (m *udpNATMap) Del(key udpNATKey) net.Conn {
+	return m.delIf(key, nil)
+}
+
+func (m *udpNATMap) delIf(key udpNATKey, expected net.Conn) net.Conn {
 	m.Lock()
 	defer m.Unlock()
 
 	targetConn, ok := m.m[key]
+	if expected != nil && targetConn != expected {
+		return nil
+	}
 	if ok {
 		delete(m.m, key)
+		m.perPeer[key.peer]--
+		if m.perPeer[key.peer] == 0 {
+			delete(m.perPeer, key.peer)
+		}
 		return targetConn
 	}
 	return nil
-}
-
-func (m *udpNATMap) Add(peer net.Addr, targetConn net.Conn) {
-	m.Set(peer.String(), targetConn)
 }
 
 func udpServerToClientCopy(c net.PacketConn, peer net.Addr, targetConn net.Conn, timeout time.Duration) error {
@@ -253,6 +374,9 @@ func udpServerToClientCopy(c net.PacketConn, peer net.Addr, targetConn net.Conn,
 
 		// server -> client: add original packet source
 		srcAddr := socks.ParseAddr(targetConn.RemoteAddr().String())
+		if len(srcAddr)+n > len(buf) {
+			continue
+		}
 		copy(buf[len(srcAddr):], buf[:n])
 		copy(buf, srcAddr)
 		_, err = c.WriteTo(buf[:len(srcAddr)+n], peer)

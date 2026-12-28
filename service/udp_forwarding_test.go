@@ -112,9 +112,12 @@ func TestUDPForwardDialFailureReleasesConcurrentPackets(t *testing.T) {
 
 func TestUDPForwardGoroutinesAreBoundedPerClient(t *testing.T) {
 	upstream := newBlockingUDPConn()
-	forward := newUDPForward(udpForwardTestStack{dialUDP: func(context.Context, *net.UDPAddr) (net.Conn, error) {
+	forward, openErr := newUDPForward(udpForwardTestStack{dialUDP: func(context.Context, *net.UDPAddr) (net.Conn, error) {
 		return upstream, nil
 	}}, "127.0.0.1:0", "192.0.2.1:53")
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
 	done := make(chan struct{})
 	baseline := runtime.NumGoroutine()
 	go func() {
@@ -174,10 +177,13 @@ func TestUDPForwardPreservesDatagramsAndReusesSession(t *testing.T) {
 	}()
 
 	var dials atomic.Int32
-	forward := newUDPForward(udpForwardTestStack{dialUDP: func(ctx context.Context, _ *net.UDPAddr) (net.Conn, error) {
+	forward, openErr := newUDPForward(udpForwardTestStack{dialUDP: func(ctx context.Context, _ *net.UDPAddr) (net.Conn, error) {
 		dials.Add(1)
 		return (&net.Dialer{}).DialContext(ctx, "udp", upstream.LocalAddr().String())
 	}}, "127.0.0.1:0", "192.0.2.1:53")
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
 	done := make(chan struct{})
 	go func() {
 		forward.startUDPForward()

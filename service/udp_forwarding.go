@@ -73,7 +73,7 @@ type udpDatagram struct {
 	accountedBytes int64
 }
 
-func newUDPForward(vpnStack stack.Stack, src, dest string) *UDPForward {
+func newUDPForward(vpnStack stack.Stack, src, dest string) (*UDPForward, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	u := &UDPForward{
 		stack:              vpnStack,
@@ -92,32 +92,37 @@ func newUDPForward(vpnStack stack.Stack, src, dest string) *UDPForward {
 	var err error
 	u.src, err = net.ResolveUDPAddr("udp", src)
 	if err != nil {
-		panic(err)
+		cancel()
+		return nil, err
 	}
 
 	host, portStr, err := net.SplitHostPort(dest)
 	if err != nil {
-		panic(err)
+		cancel()
+		return nil, err
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
-		panic(err)
+		cancel()
+		return nil, err
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		panic(fmt.Errorf("invalid host: %s", host))
+		cancel()
+		return nil, fmt.Errorf("invalid host: %s", host)
 	}
 	u.dest = &net.UDPAddr{IP: ip, Port: port}
 
 	u.listenerConn, err = net.ListenUDP("udp", u.src)
 	if err != nil {
-		panic(err)
+		cancel()
+		return nil, err
 	}
 
-	return u
+	return u, nil
 }
 
-func (u *UDPForward) startUDPForward() {
+func (u *UDPForward) startUDPForward() error {
 	u.wg.Add(1)
 	go func() {
 		defer u.wg.Done()
@@ -133,10 +138,13 @@ func (u *UDPForward) startUDPForward() {
 		n, addr, err := u.listenerConn.ReadFromUDP(buf[:])
 		if err != nil {
 			u.putBuffer(buf)
-			if !errors.Is(err, net.ErrClosed) && u.ctx.Err() == nil {
-				log.Println("UDP forward: failed to read, terminating:", err)
+			if recoverableUDPError(err) {
+				continue
 			}
-			return
+			if !errors.Is(err, net.ErrClosed) && u.ctx.Err() == nil {
+				return fmt.Errorf("read UDP forwarding listener: %w", err)
+			}
+			return nil
 		}
 
 		log.DebugPrintf("Port forwarding (UDP): %s -> %s -> %s", addr, u.src, u.dest)
@@ -162,6 +170,10 @@ func (u *UDPForward) handleOwned(data udpDatagram, addr *net.UDPAddr) {
 		return
 	}
 	conn := u.getOrCreateConnection(addr)
+	if conn == nil {
+		u.releaseDatagram(data)
+		return
+	}
 	if !conn.enqueue(data) {
 		u.releaseDatagram(data)
 		log.DebugPrintf("UDP forward: send queue full for %s, dropping packet", addr)
@@ -171,6 +183,10 @@ func (u *UDPForward) handleOwned(data udpDatagram, addr *net.UDPAddr) {
 func (u *UDPForward) getOrCreateConnection(addr *net.UDPAddr) *UDPConnection {
 	key := addr.AddrPort()
 	u.connectionsMutex.Lock()
+	if u.ctx.Err() != nil {
+		u.connectionsMutex.Unlock()
+		return nil
+	}
 	if conn := u.connections[key]; conn != nil {
 		u.markConnectionActiveLocked(key, conn)
 		u.connectionsMutex.Unlock()
@@ -457,18 +473,23 @@ func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
 	return &clone
 }
 
-func ServeUDPForwarding(vpnStack stack.Stack, bindAddress string, remoteAddress string) {
+func ServeUDPForwarding(vpnStack stack.Stack, bindAddress string, remoteAddress string) error {
 	log.Printf("UDP port forwarding: %s -> %s", bindAddress, remoteAddress)
 
-	udpForward := newUDPForward(vpnStack, bindAddress, remoteAddress)
+	udpForward, err := newUDPForward(vpnStack, bindAddress, remoteAddress)
+	if err != nil {
+		return err
+	}
 
-	hook_func.RegisterTerminalFunc("CloseUDPForwardingPort", func(ctx context.Context) error {
+	if !hook_func.RegisterTerminalFunc("CloseUDPForwardingPort", func(ctx context.Context) error {
 		log.Println("Closing UDP forwarding port...")
 		if err := udpForward.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			return fmt.Errorf("close UDP forwarding listener failed: %w", err)
 		}
 		return nil
-	})
+	}) {
+		return udpForward.Close()
+	}
 
-	udpForward.startUDPForward()
+	return udpForward.startUDPForward()
 }

@@ -48,6 +48,20 @@ func TestServiceDialCancelsPendingAndClosesEstablished(t *testing.T) {
 	}
 }
 
+type failedServiceListener struct {
+	net.Listener
+	err error
+}
+
+func (l failedServiceListener) Accept() (net.Conn, error) { return nil, l.err }
+
+func TestShadowsocksReportsTCPListenerFailure(t *testing.T) {
+	failure := errors.New("listener failed")
+	if err := tcpRemote(failedServiceListener{nil, failure}, nil, nil); !errors.Is(err, failure) {
+		t.Fatalf("got %v, want listener failure", err)
+	}
+}
+
 func TestHTTPProxyRejectsTunnelAfterClose(t *testing.T) {
 	proxy := &httpProxy{tunnels: make(map[*httpTunnel]struct{})}
 	proxy.closeTunnels()
