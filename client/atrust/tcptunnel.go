@@ -596,11 +596,13 @@ func (c *Client) validTCPTransport(key tcpTransportKey) bool {
 	}
 	return node == key.node && key.revision == c.nodeRevision
 }
+
 func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
 	return c.dialTCP(ctx, addr, func(ctx context.Context, node string) (net.Conn, error) {
 		return dialTLSContext(ctx, c.underlayDialer, "tcp", node, tunnelTLSConfig(c.tlsKeyLogWriter))
 	})
 }
+
 func (c *Client) dialTCP(ctx context.Context, addr *net.TCPAddr, dial func(context.Context, string) (net.Conn, error)) (net.Conn, error) {
 	sid, sessionRevision, err := c.tcpSession()
 	if err != nil {
@@ -722,13 +724,75 @@ func (c *Client) dialTCP(ctx context.Context, addr *net.TCPAddr, dial func(conte
 		_ = conn.Close()
 		return nil, err
 	}
-	if c.lifecycleCtx != nil {
-		tunnelConn.stopOnClose = context.AfterFunc(c.lifecycleCtx, func() { _ = conn.Close() })
-		if !c.validTCPTransport(key) {
-			tunnelConn.stopOnClose()
-			_ = conn.Close()
-			return nil, net.ErrClosed
-		}
+	host, _ := ctx.Value(resolve.ContextKeyResolveHost).(string)
+	binding := tcpBinding{
+		addr: net.TCPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone},
+		host: host, ignoreL3: resolve.IgnoreTCPPrefL3(ctx),
+		app: appID, group: nodeGroupID, domain: domain, pretend: addrPretend,
+	}
+	if !c.trackTCP(tunnelConn, key, binding) {
+		_ = conn.Close()
+		return nil, net.ErrClosed
 	}
 	return tunnelConn, nil
+}
+
+// Keep only routing inputs. A dial context may be canceled as soon as Dial returns.
+type tcpBinding struct {
+	addr                     net.TCPAddr
+	host, app, group, domain string
+	ignoreL3, pretend        bool
+}
+
+func (b tcpBinding) allowed(c *Client) bool {
+	ctx := context.Background()
+	if b.host != "" {
+		ctx = context.WithValue(ctx, resolve.ContextKeyResolveHost, b.host)
+	}
+	if b.ignoreL3 {
+		ctx = resolve.WithIgnoreTCPPrefL3(ctx)
+	}
+	app, group, domain, pretend, err := c.tcpResource(ctx, &b.addr)
+	return err == nil && app == b.app && group == b.group && domain == b.domain && pretend == b.pretend
+}
+
+func (c *Client) trackTCP(conn *tcpTunnelConn, key tcpTransportKey, b tcpBinding) bool {
+	// Serialize registration with the sweep after snapshot publication.
+	c.activeTCPMu.Lock()
+	defer c.activeTCPMu.Unlock()
+	if !c.validTCPTransport(key) {
+		return false
+	}
+	if c.activeTCP == nil {
+		c.activeTCP = make(map[*tcpTunnelConn]tcpBinding)
+	}
+	c.activeTCP[conn] = b
+	var stop func() bool
+	if c.lifecycleCtx != nil {
+		stop = context.AfterFunc(c.lifecycleCtx, func() { _ = conn.tlsConn.Close() })
+	}
+	conn.stopOnClose = func() bool {
+		c.activeTCPMu.Lock()
+		delete(c.activeTCP, conn)
+		c.activeTCPMu.Unlock()
+		return stop != nil && stop()
+	}
+	return true
+}
+
+func (c *Client) revokeStaleTCP() {
+	var revoked []*tcpTunnelConn
+	c.activeTCPMu.Lock()
+	for conn, b := range c.activeTCP {
+		if !b.allowed(c) {
+			delete(c.activeTCP, conn)
+			revoked = append(revoked, conn)
+		}
+	}
+	c.activeTCPMu.Unlock()
+	// Interrupt pending reads and writes without sending more application data.
+	for _, conn := range revoked {
+		_ = conn.tlsConn.SetDeadline(time.Now())
+		_ = conn.tlsConn.Close()
+	}
 }

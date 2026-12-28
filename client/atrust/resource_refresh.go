@@ -97,6 +97,7 @@ func (c *Client) replaceResources(ctx context.Context, body []byte, refresh bool
 	c.BestNodesRWMutex.Unlock()
 
 	if refresh {
+		c.revokeStaleTCP()
 		c.l3TunnelMu.Lock()
 		tunnel := c.l3Tunnel
 		c.l3TunnelMu.Unlock()

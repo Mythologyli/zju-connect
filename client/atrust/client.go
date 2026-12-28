@@ -72,6 +72,8 @@ type Client struct {
 	sessionFailure     chan error
 
 	resourceApplyMu  sync.Mutex
+	activeTCPMu      sync.Mutex
+	activeTCP        map[*tcpTunnelConn]tcpBinding
 	resourceSnapshot *client.ResourceSnapshot
 	resourceChanged  chan struct{}
 	nodeRevision     uint64
