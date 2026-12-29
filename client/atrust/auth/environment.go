@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strings"
 )
 
 var ErrEnvironmentUnavailable = errors.New("aTrust environment report requires verified authentication configuration")
@@ -78,16 +79,81 @@ func endpointOSFamily(goos string) string {
 	}
 }
 
+func parseEnvironmentOverrideValue(raw string) any {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 2 && ((trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']') || (trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}')) {
+		var parsed any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			return parsed
+		}
+	}
+	return raw
+}
+
+func setEnvironmentPath(root map[string]any, key string, val any) error {
+	if key == "" {
+		return errors.New("aTrust environment override key must not be empty")
+	}
+	parts := strings.Split(key, ".")
+	cur := root
+	for i, part := range parts {
+		if part == "" {
+			return fmt.Errorf("invalid aTrust environment override key %q", key)
+		}
+		if i == len(parts)-1 {
+			cur[part] = val
+			return nil
+		}
+		next, exists := cur[part]
+		if !exists {
+			child := make(map[string]any)
+			cur[part] = child
+			cur = child
+			continue
+		}
+		child, ok := next.(map[string]any)
+		if !ok {
+			return fmt.Errorf("aTrust environment override path conflict at %q", key)
+		}
+		cur = child
+	}
+	return nil
+}
+
+func applyEnvironmentOverrides(env map[string]any, overrides map[string]string) error {
+	if len(overrides) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if err := setEnvironmentPath(env, k, parseEnvironmentOverrideValue(overrides[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Session) environmentBody(policy environmentPolicy, access netip.Addr, ticket string) ([]byte, error) {
 	if s.deviceID == "" {
 		return nil, errors.New("aTrust environment requires a device identity")
 	}
 	endpoint := map[string]any{"device_id": s.deviceID}
-	osInfo := map[string]string{}
+	osInfo := map[string]any{}
 	failed := make([]string, 0)
 	for _, item := range append(policy.Env, policy.ReportItems...) {
 		if item.Name == "" {
 			return nil, errors.New("aTrust endpoint policy missing item name")
+		}
+		name := item.Name
+		if item.BindID != "" {
+			name += "." + item.BindID
+		}
+		if _, ok := s.envOverrides[name]; ok {
+			continue
 		}
 		if (item.Type == "" || item.Type == "var") && item.BindID == "" {
 			switch item.Name {
@@ -103,14 +169,14 @@ func (s *Session) environmentBody(policy environmentPolicy, access netip.Addr, t
 				continue
 			}
 		}
-		name := item.Name
-		if item.BindID != "" {
-			name += "." + item.BindID
-		}
 		failed = append(failed, name)
 	}
 	if len(osInfo) > 0 {
 		endpoint["os"] = osInfo
+	}
+	env := map[string]any{"endpoint": endpoint}
+	if err := applyEnvironmentOverrides(env, s.envOverrides); err != nil {
+		return nil, err
 	}
 	ip := ""
 	if access.IsValid() {
@@ -119,7 +185,7 @@ func (s *Session) environmentBody(policy environmentPolicy, access netip.Addr, t
 	slices.Sort(failed)
 	payload := map[string]any{
 		"deviceId": s.deviceID, "accessIp": ip,
-		"env":     map[string]any{"endpoint": endpoint},
+		"env":     env,
 		"failure": slices.Compact(failed),
 	}
 	if ticket != "" {
@@ -151,12 +217,16 @@ func (s *Session) reportEnv() error {
 		body, err = s.environmentBody(policy, netip.Addr{}, s.ticket)
 	} else {
 		// Keep the original login report for gateways without a timing hint.
+		env := map[string]any{"endpoint": map[string]any{
+			"device_id": s.deviceID, "device": map[string]any{"type": "browser"},
+			"mac_addresses": s.macAddresses,
+		}}
+		if err = applyEnvironmentOverrides(env, s.envOverrides); err != nil {
+			return err
+		}
 		body, err = json.Marshal(map[string]any{
 			"ticket": s.ticket, "deviceId": s.deviceID,
-			"env": map[string]any{"endpoint": map[string]any{
-				"device_id": s.deviceID, "device": map[string]string{"type": "browser"},
-				"mac_addresses": s.macAddresses,
-			}},
+			"env": env,
 		})
 	}
 	if err != nil {

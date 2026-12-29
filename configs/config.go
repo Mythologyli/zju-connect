@@ -1,5 +1,11 @@
 package configs
 
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
 type Config struct {
 	// Common fields
 	Protocol            string                 `koanf:"protocol"`
@@ -57,6 +63,7 @@ type Config struct {
 	SID                     string   `koanf:"sid"`
 	DeviceID                string   `koanf:"device_id"`
 	MACAddresses            []string `koanf:"mac_addresses"`
+	EnvOverride             []string `koanf:"env_override"`
 	SignKey                 string   `koanf:"sign_key"`
 	ResourceFile            string   `koanf:"resource_file"`
 	UpdateBestNodesInterval int      `koanf:"update_best_nodes_interval"`
@@ -87,4 +94,34 @@ func Default() Config {
 		UpdateBestNodesInterval: 300,
 		SessionRefreshInterval:  1800,
 	}
+}
+
+func ParseEnvOverrides(entries []string) (map[string]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	overrides := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			return nil, fmt.Errorf("ZJU Connect: invalid env_override entry %q (expected key=value)", entry)
+		}
+		for _, part := range strings.Split(key, ".") {
+			if part == "" {
+				return nil, fmt.Errorf("ZJU Connect: invalid env_override key %q", key)
+			}
+		}
+		overrides[key] = val
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for i := 0; i+1 < len(keys); i++ {
+		if strings.HasPrefix(keys[i+1], keys[i]+".") {
+			return nil, fmt.Errorf("ZJU Connect: conflicting env_override keys %q and %q", keys[i], keys[i+1])
+		}
+	}
+	return overrides, nil
 }

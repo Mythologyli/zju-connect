@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ type SessionOptions struct {
 	SID          string
 	DeviceID     string
 	MACAddresses []string
+	EnvOverrides map[string]string
 	SignKey      string
 }
 
@@ -62,6 +64,7 @@ type Client struct {
 	SID          string
 	DeviceID     string
 	MACAddresses []string
+	EnvOverrides map[string]string
 	ConnectionID string
 	SignKey      string
 
@@ -126,6 +129,7 @@ func NewClient(options ClientOptions) *Client {
 		SID:             options.Session.SID,
 		DeviceID:        options.Session.DeviceID,
 		MACAddresses:    options.Session.MACAddresses,
+		EnvOverrides:    maps.Clone(options.Session.EnvOverrides),
 		SignKey:         options.Session.SignKey,
 		underlayDialer:  options.UnderlayDialer,
 		tlsKeyLogWriter: options.TLSKeyLogWriter,
@@ -604,6 +608,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 
 	authServerHost := controllerHost(options.ServerAddress, options.ServerPort)
 	sess := auth.NewSessionContext(setupCtx, authServerHost, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
+	sess.SetEnvOverrides(c.EnvOverrides)
 	sess.OnSecurityEvent = options.OnSecurityEvent
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(cachedManifestForHost(clientAuthData, authServerHost), serverVersionInfo, manifestErr)
@@ -653,6 +658,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		loginResult, err := sess.Login(options.LoginMethod, auth.LoginOptions{
 			DeviceID:         c.DeviceID,
 			MACAddresses:     c.MACAddresses,
+			EnvOverrides:     c.EnvOverrides,
 			Cookies:          clientAuthData.Cookies,
 			TOTPSecret:       options.TOTPSecret,
 			ChallengeHandler: options.ChallengeHandler,

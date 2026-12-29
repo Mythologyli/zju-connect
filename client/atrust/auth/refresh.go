@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -56,7 +57,8 @@ func (s *Session) clearCredentials() {
 		ctx: s.ctx, client: &client, baseHost: s.baseHost, baseURL: s.baseURL, rid: s.rid,
 		OnSecurityEvent: s.OnSecurityEvent,
 		deviceID:        s.deviceID, env: s.env, macAddresses: s.macAddresses,
-		response: make(map[string]json.RawMessage),
+		envOverrides: maps.Clone(s.envOverrides),
+		response:     make(map[string]json.RawMessage),
 	}
 }
 

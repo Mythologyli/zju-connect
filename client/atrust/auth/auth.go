@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	mathrand "math/rand"
 	"net/http"
 	"net/url"
@@ -132,6 +133,7 @@ type Session struct {
 	client       *http.Client
 	deviceID     string
 	macAddresses []string
+	envOverrides map[string]string
 	signKey      []byte
 	username     string
 	totpSecret   string
@@ -244,9 +246,14 @@ type AuthInfo struct {
 type LoginOptions struct {
 	DeviceID         string
 	MACAddresses     []string
+	EnvOverrides     map[string]string
 	Cookies          []Cookie
 	TOTPSecret       string
 	ChallengeHandler authchallenge.Handler
+}
+
+func (s *Session) SetEnvOverrides(overrides map[string]string) {
+	s.envOverrides = maps.Clone(overrides)
 }
 
 type LoginResult struct {
@@ -428,6 +435,9 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 
 	s.deviceID = opts.DeviceID
 	s.macAddresses = opts.MACAddresses
+	if opts.EnvOverrides != nil {
+		s.envOverrides = maps.Clone(opts.EnvOverrides)
+	}
 	s.totpSecret = opts.TOTPSecret
 	s.challengeHandler = opts.ChallengeHandler
 	if s.challengeHandler == nil {

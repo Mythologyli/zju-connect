@@ -175,3 +175,47 @@ func TestLoginEnvironmentLegacyReportUsesConfiguredMACs(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLoginEnvironmentLegacyReportAppliesOverrides(t *testing.T) {
+	var gotBody []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, `{"code":0}`)
+	}))
+	defer srv.Close()
+	s := newTLSTestSession(srv)
+	s.deviceID = "dev"
+	s.ticket = "test"
+	s.macAddresses = []string{"legacy"}
+	s.SetEnvOverrides(map[string]string{
+		"endpoint.device.type":   "desktop",
+		"endpoint.mac_addresses": `["11:22:33:44:55:66"]`,
+		"endpoint.os.family":     "Linux",
+	})
+	if err := s.reportEnv(); err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Env struct {
+			Endpoint struct {
+				DeviceID string            `json:"device_id"`
+				Device   map[string]string `json:"device"`
+				OS       map[string]string `json:"os"`
+				MACs     []string          `json:"mac_addresses"`
+			} `json:"endpoint"`
+		} `json:"env"`
+	}
+	if err := json.Unmarshal(gotBody, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Env.Endpoint.DeviceID != "dev" ||
+		report.Env.Endpoint.Device["type"] != "desktop" ||
+		report.Env.Endpoint.OS["family"] != "Linux" ||
+		len(report.Env.Endpoint.MACs) != 1 || report.Env.Endpoint.MACs[0] != "11:22:33:44:55:66" {
+		t.Fatalf("unexpected legacy report: %s", string(gotBody))
+	}
+}

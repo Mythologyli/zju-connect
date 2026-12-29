@@ -212,3 +212,87 @@ func TestUserEnvironmentRetryAndRevocation(t *testing.T) {
 		srv.Close()
 	}
 }
+
+func TestEnvironmentOverridesPolicyAndRestore(t *testing.T) {
+	key := []byte("unit-test-only")
+	var gotBody []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case endpointStrategyPath:
+			fmt.Fprint(w, `{"code":0,"data":{"env":[{"name":"endpoint.device_id","type":"var"},{"name":"endpoint.os.family","type":"var"},{"name":"endpoint.mac_addresses","type":"var"}],"reportItems":[{"name":"endpoint.os.hostname","type":"var"},{"name":"other","type":"exec","bindId":"check"},{"name":"endpoint.unhandled","type":"var"}]}}`)
+		case userReportPath:
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			fmt.Fprint(w, `{"code":0}`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	s := newTLSTestSession(srv)
+	s.SetEnvOverrides(map[string]string{
+		"endpoint.os.family":     "Linux",
+		"endpoint.os.hostname":   "workstation",
+		"endpoint.mac_addresses": `["aa:bb:cc:dd:ee:ff"]`,
+		"other.check":            "passed",
+		"endpoint.extra.version": "10.0",
+	})
+	s.Restore("dev", "sid-1", nil)
+	s.signKey = key
+	s.csrfToken = "csrf"
+	s.verifiedConfig = true
+
+	if _, err := s.ReportEnvironment(t.Context(), netip.MustParseAddr("10.0.0.2")); err != nil {
+		t.Fatalf("ReportEnvironment: %v", err)
+	}
+
+	var report struct {
+		DeviceID string         `json:"deviceId"`
+		AccessIP string         `json:"accessIp"`
+		Env      map[string]any `json:"env"`
+		Failure  []string       `json:"failure"`
+	}
+	if err := json.Unmarshal(gotBody, &report); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	if report.DeviceID != "dev" || report.AccessIP != "10.0.0.2" {
+		t.Fatalf("unexpected header fields: %+v", report)
+	}
+	if !slices.Equal(report.Failure, []string{"endpoint.unhandled"}) {
+		t.Fatalf("failure = %v, want [endpoint.unhandled]", report.Failure)
+	}
+	endpoint := report.Env["endpoint"].(map[string]any)
+	osMap := endpoint["os"].(map[string]any)
+	if osMap["family"] != "Linux" || osMap["hostname"] != "workstation" {
+		t.Fatalf("unexpected os map: %v", osMap)
+	}
+	macs, ok := endpoint["mac_addresses"].([]any)
+	if !ok || len(macs) != 1 || macs[0] != "aa:bb:cc:dd:ee:ff" {
+		t.Fatalf("unexpected mac_addresses: %#v", endpoint["mac_addresses"])
+	}
+	extra := endpoint["extra"].(map[string]any)
+	if extra["version"] != "10.0" {
+		t.Fatalf("unexpected extra.version: %#v", extra["version"])
+	}
+	other := report.Env["other"].(map[string]any)
+	if other["check"] != "passed" {
+		t.Fatalf("unexpected other.check: %#v", other["check"])
+	}
+}
+
+func TestEnvironmentOverrideConflicts(t *testing.T) {
+	s := &Session{
+		deviceID: "dev",
+		envOverrides: map[string]string{
+			"endpoint.os":        "Linux",
+			"endpoint.os.family": "Windows",
+		},
+	}
+	if _, err := s.environmentBody(environmentPolicy{}, netip.Addr{}, ""); err == nil {
+		t.Fatal("expected path conflict error")
+	}
+}

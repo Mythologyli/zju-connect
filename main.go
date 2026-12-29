@@ -187,12 +187,18 @@ func runClient(services *sync.WaitGroup) error {
 			}
 		}
 
+		envOverrides, err := configs.ParseEnvOverrides(conf.EnvOverride)
+		if err != nil {
+			return fmt.Errorf("Configure aTrust environment overrides: %w", err)
+		}
+
 		vpnClient = atrustclient.NewClient(atrustclient.ClientOptions{
 			Session: atrustclient.SessionOptions{
 				Username:     conf.Username,
 				SID:          conf.SID,
 				DeviceID:     conf.DeviceID,
 				MACAddresses: conf.MACAddresses,
+				EnvOverrides: envOverrides,
 				SignKey:      conf.SignKey,
 			},
 			UnderlayDialer:  underlayDialer,
