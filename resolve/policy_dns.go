@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+// LookupIP represents both NODATA and NXDOMAIN as IsNotFound. Neither
+// indicates a transport failure.
+func dnsNotFound(err error) bool {
+	var e *net.DNSError
+	return errors.As(err, &e) && e.IsNotFound
+}
+
 // The controller's internal DNS servers can answer concurrently. Give the
 // preferred answer its priority window, bounded by the whole query timeout.
 func lookupPolicyDNS(parent context.Context, priority, timeout time.Duration, primary, secondary func(context.Context) (net.IP, error)) (net.IP, error) {
@@ -52,19 +59,17 @@ func lookupPolicyDNS(parent context.Context, priority, timeout time.Duration, pr
 				if r.err == nil {
 					return r.ip, nil
 				}
+				firstErr = r.err
 			default:
 			}
 			if second != nil {
 				select {
 				case fallback = <-second:
 				default:
-					return nil, ctx.Err()
+					fallback.err = ctx.Err()
 				}
 			}
-			if fallback.err == nil {
-				return fallback.ip, nil
-			}
-			return nil, ctx.Err()
+			first, second, preferFirst = nil, nil, false
 		}
 		if !preferFirst && second == nil && fallback.err == nil {
 			if err := parent.Err(); err != nil {
@@ -72,6 +77,20 @@ func lookupPolicyDNS(parent context.Context, priority, timeout time.Duration, pr
 			}
 			return fallback.ip, nil
 		}
+	}
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	// Give both policy servers a chance to return an address. If neither
+	// does, preserve a confirmed miss even when the other server timed out.
+	if dnsNotFound(firstErr) {
+		return nil, firstErr
+	}
+	if dnsNotFound(fallback.err) {
+		return nil, fallback.err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return nil, errors.Join(firstErr, fallback.err)
 }

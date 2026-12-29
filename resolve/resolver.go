@@ -57,6 +57,7 @@ type Resolver struct {
 }
 
 const remoteDNSTCPFallbackDelay = 300 * time.Millisecond
+const policyDNSQueryTimeout = 3 * time.Second
 
 type lookupIPFunc func(context.Context, string, string) ([]net.IP, error)
 
@@ -203,7 +204,7 @@ func (r *Resolver) Resolve(ctx context.Context, host string) (context.Context, n
 	return r.resolveFamily(ctx, host, "")
 }
 
-// ResolveFamily resolves the requested DNS address family without mixing A and AAAA caches.
+// ResolveFamily looks up an absolute DNS question, with separate A and AAAA caches.
 func (r *Resolver) ResolveFamily(ctx context.Context, host, family string) (context.Context, net.IP, error) {
 	if family != "ip4" && family != "ip6" {
 		return ctx, nil, fmt.Errorf("unknown DNS address family %q", family)
@@ -304,13 +305,21 @@ func (r *Resolver) resolveFamily(ctx context.Context, host, family string) (resC
 	route := r.routeLocked()
 	r.policyMu.RUnlock()
 
+	// A DNS question already contains the complete name. Keep the normalized
+	// policy/cache key, but prevent net.Resolver from appending local search
+	// domains to the question. Ordinary proxy lookups may still use short names.
+	lookupName := host
+	if family != "" && net.ParseIP(host) == nil {
+		lookupName += "."
+	}
+
 	if useRemoteDNS {
 		servers := route.servers
 		sameServer := servers.primary != "" && servers.secondary != "" && (servers.primary == servers.secondary || net.ParseIP(servers.primary).Equal(net.ParseIP(servers.secondary)))
 		paired := servers.secondaryViaVPN && servers.primary != "" && servers.secondary != "" && !sameServer
 		primary := func(lookupCtx context.Context) (net.IP, error) {
 			if family != "" {
-				return r.resolveRemote(route, lookupCtx, host, family)
+				return r.resolveRemote(route, lookupCtx, lookupName, family)
 			}
 			ip, err := r.resolveRemote(route, lookupCtx, host, "ip4")
 			if err != nil && lookupCtx.Err() == nil {
@@ -322,8 +331,8 @@ func (r *Resolver) resolveFamily(ctx context.Context, host, family string) (resC
 			if !paired {
 				return primary(lookupCtx)
 			}
-			return lookupPolicyDNS(lookupCtx, 1500*time.Millisecond, 3*time.Second, primary, func(ctx context.Context) (net.IP, error) {
-				_, ip, err := route.resolveSecondaryFamily(ctx, host, family)
+			return lookupPolicyDNS(lookupCtx, 1500*time.Millisecond, policyDNSQueryTimeout, primary, func(ctx context.Context) (net.IP, error) {
+				_, ip, err := route.resolveSecondaryFamily(ctx, lookupName, family)
 				return ip, err
 			})
 		})
@@ -335,7 +344,22 @@ func (r *Resolver) resolveFamily(ctx context.Context, host, family string) (resC
 				return ctx, nil, err
 			}
 			log.Printf("Resolve address failed using remote DNS: %s, using secondary DNS instead", host)
-			return r.lookupSecondary(ctx, route, policyGen, host, family)
+			if family == "" || !dnsNotFound(err) {
+				return r.lookupSecondary(ctx, route, policyGen, lookupName, family)
+			}
+			// A secondary resolver may know a name missing from the VPN's
+			// view. Bound that extra lookup so a silent server cannot consume
+			// the DNS handler's entire deadline and mask a valid negative.
+			fallbackCtx, cancel := context.WithTimeout(ctx, policyDNSQueryTimeout)
+			defer cancel()
+			_, fallbackIP, fallbackErr := r.lookupSecondary(fallbackCtx, route, policyGen, lookupName, family)
+			if ctx.Err() != nil {
+				return ctx, nil, ctx.Err()
+			}
+			if fallbackErr != nil && !errors.Is(fallbackErr, context.Canceled) && !errors.Is(fallbackErr, net.ErrClosed) {
+				return ctx, nil, err
+			}
+			return ctx, fallbackIP, fallbackErr
 		}
 		r.policyMu.RLock()
 		if r.policyGen == policyGen {
@@ -345,7 +369,7 @@ func (r *Resolver) resolveFamily(ctx context.Context, host, family string) (resC
 		log.Printf("%s -> %s", host, ip.String())
 		return ctx, ip, nil
 	} else {
-		return r.lookupSecondary(ctx, route, policyGen, host, family)
+		return r.lookupSecondary(ctx, route, policyGen, lookupName, family)
 	}
 }
 
@@ -469,8 +493,8 @@ func lookupIPWithTCPFallback(ctx context.Context, host, family string, udpLookup
 		select {
 		case result := <-udpResult:
 			udpDone = true
-			if result.err == nil {
-				return result.ips, false, nil
+			if result.err == nil || dnsNotFound(result.err) {
+				return result.ips, false, result.err
 			}
 			udpErr = result.err
 			startTCP()
@@ -479,8 +503,8 @@ func lookupIPWithTCPFallback(ctx context.Context, host, family string, udpLookup
 			}
 		case result := <-tcpResult:
 			tcpDone = true
-			if result.err == nil {
-				return result.ips, udpDone, nil
+			if result.err == nil || dnsNotFound(result.err) {
+				return result.ips, udpDone, result.err
 			}
 			tcpErr = result.err
 			if udpDone {
