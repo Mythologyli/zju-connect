@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 
 	tun "github.com/mythologyli/sing-tun"
@@ -16,16 +18,19 @@ import (
 	"github.com/mythologyli/zju-connect/log"
 )
 
+const dnsRouteTable = 1897
+
 type Endpoint struct {
 	client client.Client
 
-	ifce      tun.Tun
-	ifceName  string
-	readLock  sync.Mutex
-	writeLock sync.Mutex
-	configMu  sync.RWMutex
-	ip        net.IP
-	ip6       net.IP
+	ifce       tun.Tun
+	ifceName   string
+	readLock   sync.Mutex
+	writeLock  sync.Mutex
+	configMu   sync.RWMutex
+	ip         net.IP
+	ip6        net.IP
+	removeDNS6 func() error
 }
 
 func (ep *Endpoint) Write(buf []byte) error {
@@ -86,17 +91,26 @@ func NewStack(vpnClient client.Client, dnsHijack, fakeIP bool, ipResources []cli
 	}
 	if dnsHijack {
 		tunOptions.AutoRoute = true
-		tunOptions.TableIndex = 1897
+		tunOptions.TableIndex = dnsRouteTable
 	}
 	ifce, err := tun.New(tunOptions)
 	if err != nil {
 		return nil, err
 	}
-	hook_func.RegisterTerminalFunc("Close Tun Device", func(ctx context.Context) error {
-		return ifce.Close()
-	})
 	s.endpoint.ifce = ifce
 	s.endpoint.ifceName = tunName
+	if !hook_func.RegisterTerminalFunc("Close Tun Device", func(context.Context) error {
+		ep := s.endpoint
+		ep.configMu.Lock()
+		defer ep.configMu.Unlock()
+		var err error
+		if ep.removeDNS6 != nil {
+			err = ep.removeDNS6()
+		}
+		return errors.Join(err, ifce.Close())
+	}) {
+		return nil, errors.Join(net.ErrClosed, ifce.Close())
+	}
 	log.Printf("Interface Name: %s\n", tunName)
 
 	client.RegisterIPUpdateHandler(vpnClient, s.updateIP)
@@ -135,6 +149,35 @@ func (s *Stack) RemoveRoute(target string) error {
 	return exec.Command("ip", "route", "del", target, "dev", s.endpoint.ifceName).Run()
 }
 
+func runIP6(args ...string) error {
+	if output, err := exec.Command("ip", append([]string{"-6"}, args...)...).CombinedOutput(); err != nil {
+		return fmt.Errorf("ip -6 %s: %w: %s", strings.Join(args, " "), err, output)
+	}
+	return nil
+}
+
+// sing-tun installs policy routing only for address families present at
+// creation. A later IPv6 VIP needs its own route and a local UDP/53 rule.
+// Neither depends on the VIP itself, so keep them across address changes.
+func addIPv6DNSRoute(dev string) (func() error, error) {
+	table := strconv.Itoa(dnsRouteTable)
+	route := func(op string) error {
+		return runIP6("route", op, "default", "dev", dev, "table", table)
+	}
+	rule := func(op string) error {
+		return runIP6("rule", op, "priority", "9000", "iif", "lo", "ipproto", "17", "dport", "53", "lookup", table)
+	}
+	if err := route("add"); err != nil {
+		return nil, err
+	}
+	if err := rule("add"); err != nil {
+		return nil, errors.Join(err, route("del"))
+	}
+	return func() error {
+		return errors.Join(rule("del"), route("del"))
+	}, nil
+}
+
 func (s *Stack) updateIPv6(ip net.IP) error {
 	if ip.To16() == nil || ip.To4() != nil {
 		return fmt.Errorf("invalid IPv6 virtual address %v", ip)
@@ -142,17 +185,28 @@ func (s *Stack) updateIPv6(ip net.IP) error {
 	ep := s.endpoint
 	ep.configMu.Lock()
 	defer ep.configMu.Unlock()
+	if hook_func.IsTerminal() {
+		return net.ErrClosed
+	}
 	if ip.Equal(ep.ip6) {
 		return nil
 	}
-	add := exec.Command("ip", "-6", "address", "replace", ip.String()+"/128", "dev", ep.ifceName)
-	if output, err := add.CombinedOutput(); err != nil {
-		return fmt.Errorf("add IPv6 address: %w: %s", err, output)
+	address := func(op string, addr net.IP) error {
+		return runIP6("address", op, addr.String()+"/128", "dev", ep.ifceName)
+	}
+	if err := address("replace", ip); err != nil {
+		return err
 	}
 	if ep.ip6 != nil {
-		if err := exec.Command("ip", "-6", "address", "del", ep.ip6.String()+"/128", "dev", ep.ifceName).Run(); err != nil {
-			return errors.Join(err, exec.Command("ip", "-6", "address", "del", ip.String()+"/128", "dev", ep.ifceName).Run())
+		if err := address("del", ep.ip6); err != nil {
+			return errors.Join(err, address("del", ip))
 		}
+	} else if s.dnsHijack {
+		remove, err := addIPv6DNSRoute(ep.ifceName)
+		if err != nil {
+			return errors.Join(err, address("del", ip))
+		}
+		ep.removeDNS6 = remove
 	}
 	ep.ip6 = append(net.IP(nil), ip...)
 	if ep.ip == nil || ep.ip.To4() == nil {
