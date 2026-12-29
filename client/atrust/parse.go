@@ -177,11 +177,12 @@ func (c *Client) decodeResource(resource []byte, refresh bool) error {
 						log.DebugPrintf("invalid port list: %s", address.Port)
 						continue
 					}
+					isDomain := false
 					addIPRules := func(ipMin, ipMax net.IP) {
 						for _, port := range ports {
 							c.ipResources = append(c.ipResources, client.IPResource{
 								IPMin: ipMin, IPMax: ipMax, PortMin: port.min, PortMax: port.max,
-								ControllerPriority: true, TUN2WEB: appItem.SubModel == "TUN2WEB", SinglePort: len(ports) == 1,
+								ControllerPriority: true, FromDomain: isDomain, TUN2WEB: appItem.SubModel == "TUN2WEB", SinglePort: len(ports) == 1,
 								Protocol: address.Protocol, AppID: appItem.ID, NodeGroupID: appItem.NodeGroupID,
 								EnableTCPPrefL3: appItem.EnableTCPPrefL3,
 							})
@@ -190,7 +191,6 @@ func (c *Client) decodeResource(resource []byte, refresh bool) error {
 
 					// Handle host
 					hostStr := strings.TrimSpace(address.Host)
-					isDomain := false
 					// First, try to parse the host as an IP address
 					ip := net.ParseIP(hostStr)
 					if ip == nil {

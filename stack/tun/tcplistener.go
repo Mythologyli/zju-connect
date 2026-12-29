@@ -152,9 +152,17 @@ func (s *Stack) handleInboundConn(lConn net.Conn, targetIP string, targetPort ui
 		_ = lConn.Close()
 	}(lConn)
 
-	domain, resources, ok, ambiguous := s.ipPool.LookupDomain(net.ParseIP(targetIP))
+	ip := net.ParseIP(targetIP)
+	domain, resources, ok, ambiguous := s.ipPool.LookupDomain(ip)
 	if ambiguous {
-		return
+		// DNS and policy can change after the SYN. Only an independent
+		// TCP tunnel rule can authorize this connection without a host.
+		s.policyMu.RLock()
+		allowed := s.matchesStaticTCPTunnel(ip, int(targetPort), ambiguous)
+		s.policyMu.RUnlock()
+		if !allowed {
+			return
+		}
 	}
 	ctx := context.Background()
 	if ok {

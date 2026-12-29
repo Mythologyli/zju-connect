@@ -189,21 +189,17 @@ func (s *Stack) processIPv6(packet []byte) error {
 		return err
 	}
 	domain, rules, _, ambiguous := s.ipPool.LookupDomain(destination)
-	if ambiguous {
-		return client.ErrResourceNotFound
-	}
 	if client.DomainResourceExcluded(rules, protocol, port) {
 		return client.ErrResourceNotFound
 	}
 	rule, domainMatched := client.MatchDomainResource(rules, protocol, port)
-	_, ipMatched := s.matchStaticResource(destination, protocol, port)
+	ipMatched := s.matchesIPPolicy(destination, protocol, port, ambiguous)
 	if !domainMatched && !ipMatched {
 		return client.ErrResourceNotFound
 	}
 	if protocol == "tcp" && port >= 0 && s.endpoint.client.CanUseTCPTunnel() {
 		_, domainTCP := client.MatchDomainResourceWhere(rules, protocol, port, func(r client.DomainResource) bool { return !r.EnableTCPPrefL3 })
-		_, ipTCP := s.resourceIndex.MatchWhere(destination, protocol, port, func(r client.IPResource) bool { return !r.EnableTCPPrefL3 })
-		if domainTCP || (!domainMatched && ipMatched && ipTCP) {
+		if domainTCP || (!domainMatched && ipMatched && s.matchesStaticTCPTunnel(destination, port, ambiguous)) {
 			pkt := gvisorstack.NewPacketBuffer(gvisorstack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
 			defer pkt.DecRef()
 			s.tcpListenerEndpoint.dispatcher.DeliverNetworkPacket(ipv6.ProtocolNumber, pkt)
@@ -287,9 +283,6 @@ func (s *Stack) processIPV4(packet zctcpip.IPv4Packet) error {
 		return err
 	}
 	domain, resources, ok, ambiguous := s.ipPool.LookupDomain(packet.DestinationIP())
-	if ambiguous {
-		return client.ErrResourceNotFound
-	}
 	if ok {
 		log.DebugPrintf("IP to domain %s", domain)
 		if client.DomainResourceExcluded(resources, protocol, port) {
@@ -322,20 +315,20 @@ func (s *Stack) processIPV4(packet zctcpip.IPv4Packet) error {
 		}
 	}
 
-	if _, matched := s.matchStaticResource(packet.DestinationIP(), protocol, port); matched {
+	if s.matchesIPPolicy(packet.DestinationIP(), protocol, port, ambiguous) {
 		if protocol == "icmp" {
 			return s.processIPV4ICMP(packet, packet.Payload())
 		}
 		if protocol == "tcp" {
-			_, tcpTunnelMatched := s.resourceIndex.MatchWhere(packet.DestinationIP(), protocol, port, func(resource client.IPResource) bool {
-				return !resource.EnableTCPPrefL3
-			})
-			return s.processIPV4TCP(packet, packet.Payload(), tcpTunnelMatched)
+			return s.processIPV4TCP(packet, packet.Payload(), s.matchesStaticTCPTunnel(packet.DestinationIP(), port, ambiguous))
 		} else {
 			return s.processIPV4UDP(packet, packet.Payload())
 		}
 	}
 
+	if ambiguous {
+		return client.ErrResourceNotFound
+	}
 	if port != -1 {
 		return fmt.Errorf("no VPN resources found for %s:%d, [%s], skip", packet.DestinationIP(), port, protocol)
 	} else {
@@ -350,25 +343,38 @@ func (s *Stack) matchesStaticResource(destination net.IP, protocol string, port 
 	if !ok {
 		return false
 	}
-	s.resourceIndexOnce.Do(func() {
-		s.resourceIndex = ipresource.New(s.ipResources)
-		s.resourceCache = newResourceDecisionCache()
-	})
+	index := s.staticResources()
 	key := resourceDecisionKey{ip: ip, protocol: protocol, port: port}
 	if decision, ok := s.resourceCache.get(key); ok {
 		return decision
 	}
-	_, decision := s.resourceIndex.Match(destination, protocol, port)
+	_, decision := index.Match(destination, protocol, port)
 	s.resourceCache.set(key, decision)
 	return decision
 }
 
-func (s *Stack) matchStaticResource(destination net.IP, protocol string, port int) (client.IPResource, bool) {
+// Callers hold policyMu while using the current index.
+func (s *Stack) staticResources() *ipresource.Index {
 	s.resourceIndexOnce.Do(func() {
 		s.resourceIndex = ipresource.New(s.ipResources)
 		s.resourceCache = newResourceDecisionCache()
 	})
-	return s.resourceIndex.Match(destination, protocol, port)
+	return s.resourceIndex
+}
+
+// A shared address has no unique DNS identity. The controller can also
+// include resolved domain addresses in the IP index, so only an independent
+// IP rule can authorize this protocol and port in that case.
+func (s *Stack) matchesIPPolicy(destination net.IP, protocol string, port int, ambiguous bool) bool {
+	rule, ok := s.staticResources().Match(destination, protocol, port)
+	return ok && (!ambiguous || !rule.FromDomain)
+}
+
+func (s *Stack) matchesStaticTCPTunnel(destination net.IP, port int, ambiguous bool) bool {
+	_, ok := s.staticResources().MatchWhere(destination, "tcp", port, func(r client.IPResource) bool {
+		return !r.EnableTCPPrefL3 && (!ambiguous || !r.FromDomain)
+	})
+	return ok
 }
 
 func (s *Stack) UpdateIPResources(resources []client.IPResource) {

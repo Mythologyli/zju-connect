@@ -25,6 +25,7 @@ type UnderlayDialer interface {
 
 type IPResource struct {
 	ControllerPriority bool
+	FromDomain         bool // Address supplied with a domain rule, not an independent IP grant.
 	TUN2WEB            bool
 	SinglePort         bool
 	IPMin              net.IP

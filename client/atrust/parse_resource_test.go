@@ -8,6 +8,28 @@ import (
 	"github.com/mythologyli/zju-connect/client"
 )
 
+func TestParseResourceDistinguishesDomainAddresses(t *testing.T) {
+	const body = `{"data":{"appList":{"data":{"appInfo":[{"apps":[{
+		"id":"app","accessModel":"L3VPN","addressList":[
+			{"host":"one.example","port":"18081","protocol":"tcp","ip":["192.0.2.80","2001:db8::80"]},
+			{"host":"192.0.2.80","port":"18080","protocol":"tcp"},
+			{"host":"2001:db8::/64","port":"18080","protocol":"udp"}
+		]
+	}]}]}}}}`
+	c := &Client{}
+	if err := c.parseResource([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ipResources) != 4 {
+		t.Fatalf("IP rules = %v", c.ipResources)
+	}
+	for _, r := range c.ipResources {
+		if r.FromDomain != (r.PortMin == 18081) {
+			t.Errorf("incorrect IP rule origin: %+v", r)
+		}
+	}
+}
+
 func TestParseResourcePreservesMultipleRulesForDomain(t *testing.T) {
 	var policy ClientResource
 	appInfo := struct{ Apps []resourceApp }{}
