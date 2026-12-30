@@ -19,6 +19,10 @@ import (
 const guid = "{4F5CDE94-D2A3-4AA5-A4A3-0FE6CB909E83}"
 const interfaceName = "ZJU Connect"
 
+// nextHop is the gateway of network routes, see AddRoute. 192.0.2.0/24 is reserved for documentation (RFC 5737),
+// so no real host has this address.
+const nextHop = "192.0.2.1"
+
 type Endpoint struct {
 	client client.Client
 
@@ -26,6 +30,9 @@ type Endpoint struct {
 	readLock  sync.Mutex
 	writeLock sync.Mutex
 	ip        net.IP
+
+	nextHopOnce sync.Once
+	nextHopErr  error
 }
 
 func (ep *Endpoint) Write(buf []byte) error {
@@ -69,13 +76,45 @@ func (s *Stack) AddRoute(target string) error {
 		return fmt.Errorf("not a valid IPv4 address")
 	}
 
-	command := exec.Command("route", "add", ip.String(), "mask", net.IP(ipv4Net.Mask).String(), s.endpoint.ip.String(), "metric", "1")
+	gateway := s.gateway(ipv4Net)
+
+	command := exec.Command("route", "add", ip.String(), "mask", net.IP(ipv4Net.Mask).String(), gateway, "metric", "1")
 	err = command.Run()
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// gateway returns the address a route to ipv4Net goes through. Through the adapter's own address, a network route
+// makes its prefix a directly attached network, whose last address Windows takes for the broadcast address and
+// refuses to connect to. Such routes go through nextHop instead, a neighbor on the adapter. A host route has no
+// last address to lose and stays on the adapter.
+func (s *Stack) gateway(ipv4Net *net.IPNet) string {
+	if ones, _ := ipv4Net.Mask.Size(); ones < 32 && s.routeNextHop() == nil {
+		return nextHop
+	}
+	return s.endpoint.ip.String()
+}
+
+// addNextHopRoute routes nextHop through the adapter. Tests replace it, as they must not touch the route table.
+var addNextHopRoute = func(adapterIP string) error {
+	command := exec.Command("route", "add", nextHop, "mask", "255.255.255.255", adapterIP, "metric", "1")
+	return command.Run()
+}
+
+// routeNextHop routes nextHop through the adapter, once per stack. It has to be in place before the first network
+// route points at nextHop: Windows sends a route whose gateway nothing reaches yet out of whichever interface
+// does reach that address, which is the physical one by default.
+func (s *Stack) routeNextHop() error {
+	s.endpoint.nextHopOnce.Do(func() {
+		s.endpoint.nextHopErr = addNextHopRoute(s.endpoint.ip.String())
+		if s.endpoint.nextHopErr != nil {
+			log.Printf("Route to %s failed: %v", nextHop, s.endpoint.nextHopErr)
+		}
+	})
+	return s.endpoint.nextHopErr
 }
 
 func NewStack(client client.Client, dnsHijack, fakeIP bool, ipResources []client.IPResource) (*Stack, error) {

@@ -307,9 +307,11 @@ func main() {
 		}
 
 		if conf.AddRoute && ipSet != nil {
-			for _, prefix := range ipSet.Prefixes() {
-				log.Printf("Add route to %s", prefix.String())
-				_ = vpnTUNStack.AddRoute(prefix.String())
+			if err := tun.AddRoutes(ipSet.Prefixes(), func(target string) error {
+				log.Printf("Add route to %s", target)
+				return vpnTUNStack.AddRoute(target)
+			}); err != nil {
+				log.Printf("Add routes: %v", err)
 			}
 		} else if !conf.AddRoute && !conf.DisableZJUConfig && conf.Protocol == "easyconnect" {
 			log.Println("Add route to 10.0.0.0/8")
