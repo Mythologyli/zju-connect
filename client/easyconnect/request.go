@@ -213,8 +213,8 @@ func (c *Client) loginSMS() error {
 		_ = Body.Close()
 	}(resp.Body)
 
-	if handled, err := c.continueAuth(buf.Bytes()); handled {
-		return err
+	if reply, ok := parseAuthStep(buf.Bytes()); ok {
+		return c.handleAuthResponse(reply)
 	}
 
 	if !strings.Contains(buf.String(), "Auth sms suc") && !strings.Contains(buf.String(), "欢迎访问") {
@@ -279,8 +279,8 @@ func (c *Client) loginTOTP() error {
 		_ = Body.Close()
 	}(resp.Body)
 
-	if handled, err := c.continueAuth(buf.Bytes()); handled {
-		return err
+	if reply, ok := parseAuthStep(buf.Bytes()); ok {
+		return c.handleAuthResponse(reply)
 	}
 
 	if !strings.Contains(buf.String(), "Totp auth succ") {
@@ -355,15 +355,19 @@ func (c *Client) loginCert() error {
 		_ = Body.Close()
 	}(resp.Body)
 
-	if handled, err := c.continueAuth(buf.Bytes()); handled {
-		return err
+	if reply, ok := parseAuthStep(buf.Bytes()); ok {
+		// M7.6.8R2 can report a profile redirect as Result=0 after a
+		// successful certificate login (#110). Never skip another factor.
+		if reply.Result == "0" && reply.PwpErrorCode == "16" && !reply.hasNextAuth() &&
+			(reply.ErrorCode == "" || reply.ErrorCode == "1") && certSuccessMessage(reply.Message) {
+			reply.Result = "1"
+			log.Print("Cert verification success (server returned pwpErrorCode=16, profile redirect ignored)")
+		}
+		return c.handleAuthResponse(reply)
 	}
 
 	response := buf.String()
-	certSuccess := strings.Contains(response, "<Result>1</Result>") ||
-		strings.Contains(response, "Login successfully") ||
-		strings.Contains(response, "Auth cert suc")
-	if !certSuccess {
+	if !strings.Contains(response, "<Result>1</Result>") && !certSuccessMessage(response) {
 		debug.PrintStack()
 		return errors.New("Cert verification failed: " + response)
 	}
@@ -381,6 +385,10 @@ func (c *Client) loginCert() error {
 	}
 
 	return nil
+}
+
+func certSuccessMessage(message string) bool {
+	return strings.Contains(message, "Login successfully") || strings.Contains(message, "Auth cert suc")
 }
 
 func (c *Client) requestConfig() (string, error) {
