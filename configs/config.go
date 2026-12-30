@@ -46,6 +46,9 @@ type Config struct {
 	DisableMultiLine   bool     `koanf:"disable_multi_line"`
 	CustomProxyDomain  []string `koanf:"custom_proxy_domain"`
 	TwfID              string   `koanf:"twf_id"`
+	HIDMAC             string   `koanf:"hid_mac"`
+	HIDHostname        string   `koanf:"hid_hostname"`
+	HIDRegister        bool     `koanf:"hid_register"`
 
 	// aTrust fields
 	AuthType                string   `koanf:"auth_type"`

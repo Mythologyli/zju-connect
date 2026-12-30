@@ -3,8 +3,56 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestHIDConfigurationSources(t *testing.T) {
+	file := writeConfig(t, "hid_mac = '02-00-00-00-00-01'\nhid_hostname = 'file-device'\nhid_register = true\n")
+	env := []string{"ZJU_CONNECT_HID_MAC=02-00-00-00-00-02", "ZJU_CONNECT_HID_HOSTNAME=env-device", "ZJU_CONNECT_HID_REGISTER=false"}
+	for _, tt := range []struct {
+		name, mac, host string
+		args, env       []string
+		register        bool
+	}{
+		{name: "defaults"},
+		{name: "TOML", args: []string{"--config", file}, mac: "02-00-00-00-00-01", host: "file-device", register: true},
+		{name: "environment", args: []string{"--config", file}, env: env, mac: "02-00-00-00-00-02", host: "env-device"},
+		{name: "CLI", args: []string{"--config", file, "-hid-mac", "02-00-00-00-00-03", "-hid-hostname", "cli-device", "-hid-register"}, env: env, mac: "02-00-00-00-00-03", host: "cli-device", register: true},
+		{name: "explicit false", args: []string{"--config", file, "--hid-register=false"}, mac: "02-00-00-00-00-01", host: "file-device"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			options, _, err := loadStartupOptions(tt.args, func() []string { return tt.env })
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := options.Config
+			if cfg.HIDMAC != tt.mac || cfg.HIDHostname != tt.host || cfg.HIDRegister != tt.register {
+				t.Fatalf("HID settings = %q, %q, %t; want %q, %q, %t", cfg.HIDMAC, cfg.HIDHostname, cfg.HIDRegister, tt.mac, tt.host, tt.register)
+			}
+		})
+	}
+}
+
+func TestRemovedHIDOptionsAreRejected(t *testing.T) {
+	for _, flag := range []string{"hid", "hid-verify", "hid-primary", "hid-hosts", "hid-wait-timeout", "hid-poll-interval"} {
+		key := strings.ReplaceAll(flag, "-", "_")
+		for _, source := range []struct {
+			name      string
+			args, env []string
+		}{
+			{name: "CLI", args: []string{"--" + flag, "unused"}},
+			{name: "TOML", args: []string{"--config", writeConfig(t, key+" = 'unused'\n")}},
+			{name: "environment", env: []string{"ZJU_CONNECT_" + strings.ToUpper(key) + "=unused"}},
+		} {
+			t.Run(flag+"/"+source.name, func(t *testing.T) {
+				if _, _, err := loadStartupOptions(source.args, func() []string { return source.env }); err == nil {
+					t.Fatal("removed option was accepted")
+				}
+			})
+		}
+	}
+}
 
 func TestSessionRefreshConfiguration(t *testing.T) {
 	file := writeConfig(t, "session_refresh_interval = 900\n")

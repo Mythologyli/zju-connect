@@ -55,6 +55,9 @@ custom_proxy_domain = [
 #    "nature.com"
 ]
 twf_id = ""
+hid_mac = "" # MAC for hardware authentication, e.g. "02-00-00-00-00-01"
+hid_hostname = "" # Empty uses the local system hostname
+hid_register = false # Apply for device binding when required; return approval status immediately
 
 
 # aTrust specific settings

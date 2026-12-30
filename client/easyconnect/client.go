@@ -30,6 +30,7 @@ type AuthOptions struct {
 	TOTPSecret    string
 	Certificate   tls.Certificate
 	GraphCodeFile string
+	HID           HIDOptions
 }
 
 type ResourceOptions struct {
@@ -54,6 +55,7 @@ type Client struct {
 	password          string
 	totpSecret        string
 	tlsCert           tls.Certificate
+	hid               HIDOptions
 	testMultiLine     bool
 	parseResource     bool
 	useDomainResource bool
@@ -102,6 +104,7 @@ func NewClient(options Options) *Client {
 		password:          options.Auth.Password,
 		totpSecret:        options.Auth.TOTPSecret,
 		tlsCert:           options.Auth.Certificate,
+		hid:               options.Auth.HID,
 		testMultiLine:     options.TestMultiLine,
 		parseResource:     options.Resources.Fetch,
 		useDomainResource: options.Resources.IncludeDomains,
