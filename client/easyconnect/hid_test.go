@@ -222,6 +222,10 @@ func TestAuthenticationFactorDispatch(t *testing.T) {
 		{"SMS", "2", "auth/sms", "2", "1", errSMSRequired},
 		{"TOTP", "2", "auth/token", "7", "1", errTOTPRequired},
 		{"certificate", "2", "", "0", "1", errCertRequired},
+		{"legacy SMS without result", "", "", "2", "", errSMSRequired},
+		{"legacy token service", "2", "token", "7", "1", errTOTPRequired},
+		{"legacy certificate without result", "", "cert", "0", "1", errCertRequired},
+		{"known service takes precedence", "2", "auth/sms", "7", "1", errSMSRequired},
 		{"finished", "1", "", "-1", "1", nil},
 		{"legacy finished", "1", "", "", "", nil},
 		{"relogin finished", "1", "", "-1", "20021", nil},
@@ -242,9 +246,11 @@ func TestAuthenticationFactorDispatch(t *testing.T) {
 		{Result: "0", ErrorCode: "20021"},
 		{Result: "1", NextService: "auth/unknown", ErrorCode: "1"},
 		{Result: "2", NextAuth: "-1", ErrorCode: "1"},
+		{Result: "2", NextService: "auth/unknown", NextAuth: "4", ErrorCode: "1"},
+		{NextAuth: "4", ErrorCode: "1"},
 		{},
 	} {
-		if err := c.handleAuthResponse(reply); err == nil {
+		if err := c.handleAuthResponse(reply); err == nil || errors.Is(err, errHIDRequired) {
 			t.Fatalf("invalid/unsupported response was accepted: %+v", reply)
 		}
 	}
