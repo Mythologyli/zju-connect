@@ -136,6 +136,7 @@ func newFlagSet(defaults configs.Config) *pflag.FlagSet {
 	flags.String("resource-file", defaults.ResourceFile, "aTrust Resource File")
 	flags.Int("update-best-nodes-interval", defaults.UpdateBestNodesInterval, "Interval to update best nodes in seconds")
 	flags.Int("session-refresh-interval", defaults.SessionRefreshInterval, "aTrust session refresh interval in seconds (0 disables)")
+	flags.StringArray("env-override", nil, "Override aTrust environment report field (key=value, repeatable)")
 
 	for _, spec := range collectionSpecs {
 		flags.String(spec.FlagName, "", spec.Help)
@@ -205,7 +206,7 @@ func loadStartupOptions(args []string, environ func() []string) (startupOptions,
 		EnvironFunc: func() []string { return envValues },
 		TransformFunc: func(key, value string) (string, any) {
 			key = strings.ToLower(strings.TrimPrefix(key, envPrefix))
-			if key == "config" || isCollectionEnvKey(key) {
+			if key == "config" || key == "env_override" || isCollectionEnvKey(key) {
 				return "", nil
 			}
 			return key, value
@@ -223,6 +224,11 @@ func loadStartupOptions(args []string, environ func() []string) (startupOptions,
 	if err := applyCollectionValues(k, collectionValuesFromEnvironment(envValues)); err != nil {
 		return startupOptions{}, flags, fmt.Errorf("load environment: %w", err)
 	}
+	if raw, ok := lookupEnvironment(envValues, envPrefix+"ENV_OVERRIDE"); ok {
+		if err := k.Set("env_override", splitEnvOverrideList(raw)); err != nil {
+			return startupOptions{}, flags, fmt.Errorf("load environment: %w", err)
+		}
+	}
 
 	cliProvider := posflag.ProviderWithFlag(flags, ".", k, func(flag *pflag.Flag) (string, any) {
 		key, ok := configKeyForFlag(flag.Name)
@@ -237,6 +243,15 @@ func loadStartupOptions(args []string, environ func() []string) (startupOptions,
 
 	if err := applyCollectionValues(k, collectionValuesFromFlags(flags)); err != nil {
 		return startupOptions{}, flags, err
+	}
+	if flag := flags.Lookup("env-override"); flag.Changed {
+		values, err := flags.GetStringArray("env-override")
+		if err != nil {
+			return startupOptions{}, flags, err
+		}
+		if err := k.Set("env_override", values); err != nil {
+			return startupOptions{}, flags, err
+		}
 	}
 
 	var cfg configs.Config
@@ -339,7 +354,7 @@ func configKeyForFlag(name string) (string, bool) {
 		}
 	}
 	switch name {
-	case "config", "version", "auth-info", "trust-device", "untrust-device":
+	case "config", "version", "auth-info", "trust-device", "untrust-device", "env-override":
 		return "", false
 	case "server":
 		return "server_address", true
@@ -464,6 +479,47 @@ func parseProxyDomains(value string) []string {
 	return strings.Split(value, ",")
 }
 
+func splitEnvOverrideList(value string) []string {
+	if value == "" {
+		return nil
+	}
+	var entries []string
+	start := 0
+	depth := 0
+	inString := false
+	escaped := false
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '[', '{':
+			depth++
+		case ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				entries = append(entries, value[start:i])
+				start = i + 1
+			}
+		}
+	}
+	entries = append(entries, value[start:])
+	return entries
+}
+
 func zjuServerWorkaround(cfg *configs.Config) {
 	if cfg.Protocol == "atrust" && cfg.ServerAddress == "rvpn.zju.edu.cn" {
 		fmt.Println("ZJU Connect: set default aTrust server address to vpn.zju.edu.cn")
@@ -504,6 +560,9 @@ func validateConfig(cfg configs.Config) error {
 		if !domainPattern.MatchString(domain) {
 			return fmt.Errorf("ZJU Connect: %s is not a valid domain", domain)
 		}
+	}
+	if _, err := configs.ParseEnvOverrides(cfg.EnvOverride); err != nil {
+		return err
 	}
 	return nil
 }

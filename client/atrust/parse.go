@@ -1,7 +1,9 @@
 package atrust
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -12,9 +14,33 @@ import (
 	"inet.af/netaddr"
 )
 
+type dnsOptions struct {
+	FirstDNS, SecondDNS, FirstDNSV6, SecondDNSV6 string
+	EnableV6                                     json.RawMessage
+}
+
+func (d dnsOptions) servers() []string {
+	var out []string
+	for _, v := range []string{d.FirstDNS, d.SecondDNS} {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	if string(d.EnableV6) == "1" || string(d.EnableV6) == "true" {
+		for _, v := range []string{d.FirstDNSV6, d.SecondDNSV6} {
+			if ip := net.ParseIP(v); ip != nil && ip.To4() == nil {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
 type ClientResource struct {
+	Code int
 	Data struct {
 		AppList struct {
+			Code int
 			Data struct {
 				AppInfo []struct {
 					Apps []resourceApp
@@ -38,25 +64,10 @@ type ClientResource struct {
 		}
 
 		SDPPolicy struct {
+			Code int
 			Data struct {
 				ClientOption struct {
-					Tun0RTT struct {
-						MaxIdleConnNum    int64 `json:"maxIdleConnNum"`
-						MaxIdleLingerTime int64 `json:"maxIdleLingerTime"`
-						MinIdleConnNum    int64 `json:"minIdleConnNum"`
-						Enable            bool  `json:"enable"`
-						PreConnNum        int64 `json:"preConnNum"`
-					} `json:"tun0rtt"`
-
-					DNSOption struct {
-						FirstDNS  string
-						SecondDNS string
-					}
-
-					DNSOptionV2 struct {
-						FirstDNS  string
-						SecondDNS string
-					}
+					DNSOption, DNSOptionV2 dnsOptions
 				}
 			}
 		}
@@ -64,12 +75,15 @@ type ClientResource struct {
 }
 
 type resourceApp struct {
-	ID              string
-	NodeGroupID     string
-	AccessModel     string
-	EnableTCPPrefL3 bool
-	AddrPretend     any `json:"addrPretend"`
-	AddressList     []resourceAddress
+	SubModel           string
+	ID                 string
+	NodeGroupID        string
+	AccessModel        string
+	EnableTCPPrefL3    bool
+	AddrPretend        any `json:"addrPretend"`
+	AddressList        []resourceAddress
+	IPv6AddressList    []resourceAddress
+	ExcludeAddressList []resourceAddress
 }
 
 type resourceAddress struct {
@@ -86,7 +100,31 @@ func resourceAddrPretend(value any) bool {
 	return true
 }
 
-func (c *Client) parseResource(resource []byte) error {
+type resourcePortRange struct {
+	min, max int
+}
+
+func parseResourcePorts(value string) []resourcePortRange {
+	var ports []resourcePortRange
+	for part := range strings.SplitSeq(value, ",") {
+		first, last, hasRange := strings.Cut(part, "-")
+		min, err := strconv.Atoi(first)
+		if err != nil || min < 1 || min > 65535 {
+			return nil
+		}
+		max := min
+		if hasRange {
+			max, err = strconv.Atoi(last)
+			if err != nil || max < 1 || max > 65535 {
+				return nil
+			}
+		}
+		ports = append(ports, resourcePortRange{min: min, max: max})
+	}
+	return ports
+}
+
+func (c *Client) decodeResource(resource []byte, refresh bool) error {
 	log.Println("Parsing resource...")
 
 	var clientResource ClientResource
@@ -95,102 +133,89 @@ func (c *Client) parseResource(resource []byte) error {
 		return err
 	}
 
+	if clientResource.Code != 0 {
+		return fmt.Errorf("clientResource returned code %d", clientResource.Code)
+	}
+	if clientResource.Data.AppList.Code != 0 {
+		return fmt.Errorf("appList returned code %d", clientResource.Data.AppList.Code)
+	}
+	if clientResource.Data.SDPPolicy.Code != 0 {
+		return fmt.Errorf("sdpPolicy returned code %d", clientResource.Data.SDPPolicy.Code)
+	}
+
+	// An explicitly empty appInfo array revokes applications. A missing/null
+	// list is not evidence of revocation and must not replace a live policy.
+	if refresh && clientResource.Data.AppList.Data.AppInfo == nil {
+		return fmt.Errorf("appList response missing appInfo")
+	}
+
 	ipSetBuilder := netaddr.IPSetBuilder{}
 	c.ipResources = make([]client.IPResource, 0)
 	c.domainResources = make(client.DomainResources)
 	c.dnsResource = make(map[string][]net.IP)
 
+	order := 0
 	for _, app := range clientResource.Data.AppList.Data.AppInfo {
 		for _, appItem := range app.Apps {
 			if appItem.AccessModel != "L3VPN" {
 				log.DebugPrintf("Ignore unsupported aTrust access model %q for app %s", appItem.AccessModel, appItem.ID)
 				continue
 			}
-			for _, address := range appItem.AddressList {
+			excludes := make([]string, 0, len(appItem.ExcludeAddressList))
+			for _, entry := range appItem.ExcludeAddressList {
+				if pattern := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entry.Host)), "."); pattern != "" {
+					excludes = append(excludes, pattern)
+				}
+			}
+			var authDomain string
+			pretend := resourceAddrPretend(appItem.AddrPretend)
+			for pos, address := range append(appItem.AddressList, appItem.IPv6AddressList...) {
+				order++
 				if address.Protocol == "tcp" || address.Protocol == "udp" || address.Protocol == "all" {
-					// Handle port
-					portStr := address.Port
-					var portMin, portMax int
-					if strings.Contains(portStr, "-") {
-						// Handle port range
-						ports := strings.Split(portStr, "-")
-						if len(ports) != 2 {
-							log.DebugPrintf("invalid port range: %s", portStr)
-							continue
+					ports := parseResourcePorts(address.Port)
+					if len(ports) == 0 {
+						log.DebugPrintf("invalid port list: %s", address.Port)
+						continue
+					}
+					isDomain := false
+					addIPRules := func(ipMin, ipMax net.IP) {
+						for _, port := range ports {
+							c.ipResources = append(c.ipResources, client.IPResource{
+								IPMin: ipMin, IPMax: ipMax, PortMin: port.min, PortMax: port.max,
+								ControllerPriority: true, FromDomain: isDomain, TUN2WEB: appItem.SubModel == "TUN2WEB", SinglePort: len(ports) == 1,
+								Protocol: address.Protocol, AppID: appItem.ID, NodeGroupID: appItem.NodeGroupID,
+								EnableTCPPrefL3: appItem.EnableTCPPrefL3,
+							})
 						}
-						portMin, err = strconv.Atoi(ports[0])
-						if err != nil {
-							log.DebugPrintf("invalid port range: %s", portStr)
-							continue
-						}
-						portMax, err = strconv.Atoi(ports[1])
-						if err != nil {
-							log.DebugPrintf("invalid port range: %s", portStr)
-							continue
-						}
-					} else {
-						// Handle single port
-						portMin, err = strconv.Atoi(portStr)
-						if err != nil {
-							log.DebugPrintf("invalid port: %s", portStr)
-							continue
-						}
-						portMax = portMin // Single port means min and max are the same
 					}
 
 					// Handle host
-					hostStr := address.Host
-					isDomain := false
+					hostStr := strings.TrimSpace(address.Host)
 					// First, try to parse the host as an IP address
 					ip := net.ParseIP(hostStr)
 					if ip == nil {
 						// Try to parse as CIDR notation (e.g. 10.13.0.0/16)
 						if _, ipNet, cidrErr := net.ParseCIDR(hostStr); cidrErr == nil {
-							ip4 := ipNet.IP.To4()
-							if ip4 != nil {
-								ipMax4 := make(net.IP, len(ip4))
-								for i := range ip4 {
-									ipMax4[i] = ip4[i] | ^ipNet.Mask[i]
-								}
-								ipSetBuilder.AddPrefix(netaddr.MustParseIPPrefix(hostStr))
-
-								c.ipResources = append(c.ipResources, client.IPResource{
-									IPMin:           ip4.To16(),
-									IPMax:           ipMax4.To16(),
-									PortMin:         portMin,
-									PortMax:         portMax,
-									Protocol:        address.Protocol,
-									AppID:           appItem.ID,
-									NodeGroupID:     appItem.NodeGroupID,
-									EnableTCPPrefL3: appItem.EnableTCPPrefL3,
-								})
-
-								log.DebugPrintf("Add CIDR: %s (%s ~ %s), Port range: %d ~ %d, [%s]", hostStr, ip4, ipMax4, portMin, portMax, address.Protocol)
-							} else {
-								log.DebugPrintf("IPv6 CIDR found: %s, skipping", hostStr)
+							start := ipNet.IP
+							end := make(net.IP, len(start))
+							for j := range start {
+								end[j] = start[j] | ^ipNet.Mask[j]
 							}
+							ipSetBuilder.AddPrefix(netaddr.MustParseIPPrefix(ipNet.String()))
+							addIPRules(start.To16(), end.To16())
 						} else if ipParts := strings.Split(hostStr, "-"); len(ipParts) == 2 {
 							ipMin := net.ParseIP(ipParts[0])
 							ipMax := net.ParseIP(ipParts[1])
 							if ipMin != nil && ipMax != nil {
 								// It's a range of IP addresses
-								if ipMin.To4() != nil {
+								if (ipMin.To4() == nil) == (ipMax.To4() == nil) && bytes.Compare(ipMin.To16(), ipMax.To16()) <= 0 {
 									ipSetBuilder.AddRange(netaddr.IPRangeFrom(netaddr.MustParseIP(ipMin.String()), netaddr.MustParseIP(ipMax.String())))
 
-									c.ipResources = append(c.ipResources, client.IPResource{
-										IPMin:           ipMin,
-										IPMax:           ipMax,
-										PortMin:         portMin,
-										PortMax:         portMax,
-										Protocol:        address.Protocol,
-										AppID:           appItem.ID,
-										NodeGroupID:     appItem.NodeGroupID,
-										EnableTCPPrefL3: appItem.EnableTCPPrefL3,
-									})
+									addIPRules(ipMin, ipMax)
 
-									log.DebugPrintf("Add IP range: %s ~ %s, Port range: %d ~ %d, [%s]", ipMin, ipMax, portMin, portMax, address.Protocol)
+									log.DebugPrintf("Add IP range: %s ~ %s, Ports: %s, [%s]", ipMin, ipMax, address.Port, address.Protocol)
 								} else {
-									log.DebugPrintf("IPv6 address range found: %s ~ %s, skipping", ipMin, ipMax)
+									log.DebugPrintf("Unsupported address range: %s ~ %s, skipping", ipMin, ipMax)
 								}
 							} else {
 								isDomain = true
@@ -200,24 +225,8 @@ func (c *Client) parseResource(resource []byte) error {
 						}
 					} else {
 						// It's an IP address
-						if ip.To4() != nil {
-							ipSetBuilder.Add(netaddr.MustParseIP(ip.String()))
-
-							c.ipResources = append(c.ipResources, client.IPResource{
-								IPMin:           ip,
-								IPMax:           ip,
-								PortMin:         portMin,
-								PortMax:         portMax,
-								Protocol:        address.Protocol,
-								AppID:           appItem.ID,
-								NodeGroupID:     appItem.NodeGroupID,
-								EnableTCPPrefL3: appItem.EnableTCPPrefL3,
-							})
-
-							log.DebugPrintf("Add IP: %s, Port range: %d ~ %d, [%s]", ip, portMin, portMax, address.Protocol)
-						} else {
-							log.DebugPrintf("IPv6 address found: %s, skipping", ip)
-						}
+						ipSetBuilder.Add(netaddr.MustParseIP(ip.String()))
+						addIPRules(ip, ip)
 					}
 
 					if isDomain {
@@ -226,17 +235,31 @@ func (c *Client) parseResource(resource []byte) error {
 							log.DebugPrintf("Ignore unsupported domain pattern: %s", hostStr)
 							continue
 						}
-						c.domainResources[domain] = append(c.domainResources[domain], client.DomainResource{
-							PortMin:         portMin,
-							PortMax:         portMax,
-							Protocol:        address.Protocol,
-							AppID:           appItem.ID,
-							NodeGroupID:     appItem.NodeGroupID,
-							EnableTCPPrefL3: appItem.EnableTCPPrefL3,
-							AddrPretend:     resourceAddrPretend(appItem.AddrPretend),
-						})
+						// 2.5.16 sends only host, port and protocol. The tunnel client
+						// classifies the first application address before building auth.
+						if pos == 0 && !pretend {
+							authDomain = strings.ToLower(hostStr)
+						}
+						policy := &client.ApplicationDomainPolicy{
+							AuthDomain: authDomain, TUN2WEB: appItem.SubModel == "TUN2WEB",
+							Pattern:      strings.TrimSuffix(strings.ToLower(hostStr), "."),
+							ExcludeHosts: excludes, SinglePort: len(ports) == 1, Order: order,
+						}
+						for _, port := range ports {
+							c.domainResources[domain] = append(c.domainResources[domain], client.DomainResource{
+								PortMin:         port.min,
+								PortMax:         port.max,
+								Protocol:        address.Protocol,
+								AppID:           appItem.ID,
+								NodeGroupID:     appItem.NodeGroupID,
+								EnableTCPPrefL3: appItem.EnableTCPPrefL3,
+								AddrPretend:     pretend,
+								MatchFullHost:   true,
+								Policy:          policy,
+							})
+						}
 
-						log.DebugPrintf("Add domain: %s, Port range: %d ~ %d, [%s]", hostStr, portMin, portMax, address.Protocol)
+						log.DebugPrintf("Add domain: %s, Ports: %s, [%s]", hostStr, address.Port, address.Protocol)
 					}
 
 					// Handle DNS rules
@@ -249,18 +272,10 @@ func (c *Client) parseResource(resource []byte) error {
 						for _, ipStr := range address.IP {
 							ip := net.ParseIP(ipStr)
 							if ip != nil {
-								if ip.To4() != nil {
-									ipSetBuilder.Add(netaddr.MustParseIP(ip.String()))
-									c.dnsResource[hostStr] = append(c.dnsResource[hostStr], ip)
-									c.ipResources = append(c.ipResources, client.IPResource{
-										IPMin: ip, IPMax: ip, PortMin: portMin, PortMax: portMax,
-										Protocol: address.Protocol, AppID: appItem.ID, NodeGroupID: appItem.NodeGroupID,
-										EnableTCPPrefL3: appItem.EnableTCPPrefL3,
-									})
-									log.DebugPrintf("Add DNS rule: %s -> %s", hostStr, ipStr)
-								} else {
-									log.DebugPrintf("IPv6 address found: %s, skipping", ip)
-								}
+								ipSetBuilder.Add(netaddr.MustParseIP(ip.String()))
+								dnsName := strings.TrimSuffix(strings.ToLower(hostStr), ".")
+								c.dnsResource[dnsName] = append(c.dnsResource[dnsName], ip)
+								addIPRules(ip, ip)
 							} else {
 								log.DebugPrintf("Invalid IP: %s", ipStr)
 							}
@@ -271,15 +286,10 @@ func (c *Client) parseResource(resource []byte) error {
 		}
 	}
 
-	dnsOption := clientResource.Data.SDPPolicy.Data.ClientOption.DNSOption
-	if dnsOption.FirstDNS == "" {
-		dnsOption = clientResource.Data.SDPPolicy.Data.ClientOption.DNSOptionV2
-	}
-	c.dnsServers = c.dnsServers[:0]
-	for _, server := range []string{dnsOption.FirstDNS, dnsOption.SecondDNS} {
-		if server != "" {
-			c.dnsServers = append(c.dnsServers, server)
-		}
+	option := clientResource.Data.SDPPolicy.Data.ClientOption
+	c.dnsServers = option.DNSOption.servers()
+	if len(c.dnsServers) == 0 {
+		c.dnsServers = option.DNSOptionV2.servers()
 	}
 	if len(c.dnsServers) > 0 {
 		c.dnsServer = c.dnsServers[0]
@@ -297,8 +307,11 @@ func (c *Client) parseResource(resource []byte) error {
 			if address == "{{sdpcHost}}" {
 				address = c.serverAddress
 			}
-			if !strings.Contains(address, ":") {
-				address += ":441"
+			hostLiteral := strings.TrimSuffix(strings.TrimPrefix(address, "["), "]")
+			if net.ParseIP(hostLiteral) != nil {
+				address = net.JoinHostPort(hostLiteral, "441")
+			} else if !strings.Contains(address, ":") {
+				address = net.JoinHostPort(address, "441")
 			}
 			switch strings.ToLower(addressInfo.Type) {
 			case "wan":
@@ -315,7 +328,7 @@ func (c *Client) parseResource(resource []byte) error {
 				continue
 			}
 			ip := net.ParseIP(host)
-			if ip != nil && ip.To4() != nil {
+			if ip != nil {
 				ipSetBuilder.Remove(netaddr.MustParseIP(ip.String()))
 				log.DebugPrintf("Remove IP from IP set to prevent circular routing: %s", ip)
 			}
@@ -329,19 +342,19 @@ func (c *Client) parseResource(resource []byte) error {
 		)
 	}
 
-	c.ipSet, _ = ipSetBuilder.IPSet()
+	c.ipSet, err = ipSetBuilder.IPSet()
+	if err != nil {
+		return fmt.Errorf("build resource routes: %w", err)
+	}
 	c.resourceIndex = ipresource.New(c.ipResources)
 
 	return nil
 }
 
 func normalizePolicyDomain(domain string) string {
-	domain = strings.TrimSpace(domain)
-	if strings.HasPrefix(domain, "*.") {
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if strings.HasPrefix(domain, "*.") && !strings.ContainsAny(domain[2:], "*?") {
 		return domain[1:]
-	}
-	if strings.Contains(domain, "*") {
-		return ""
 	}
 	return domain
 }

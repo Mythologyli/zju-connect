@@ -2,12 +2,9 @@ package auth
 
 import (
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 
 	"github.com/mythologyli/zju-connect/client/authchallenge"
-	"github.com/mythologyli/zju-connect/log"
 )
 
 type HTTPSOauth2Login struct {
@@ -69,7 +66,7 @@ func (s *Session) interactiveHttpsOauth2(loginURL string) (string, error) {
 
 	callbackURL, err := url.Parse(response.CallbackURL)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("invalid portal callback URL")
 	}
 	if err := validateHTTPSOauth2CallbackURL(callbackURL); err != nil {
 		return "", err
@@ -90,39 +87,5 @@ func validateHTTPSOauth2CallbackURL(callbackURL *url.URL) error {
 }
 
 func (s *Session) httpsOauth2(callback string) error {
-	log.Println("Perform GET /passport/v1/auth/httpsOauth2")
-
-	req, _ := http.NewRequest("GET", callback, nil)
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	prevCheckRedirect := s.client.CheckRedirect
-	s.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	defer func() { s.client.CheckRedirect = prevCheckRedirect }()
-
-	resp, err := s.request(req)
-	if err != nil {
-		return err
-	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-
-	if resp.StatusCode != 302 {
-		return fmt.Errorf("invalid status code: %d", resp.StatusCode)
-	}
-
-	ticket, err := parsePortalTicketFromRedirect(resp.Header.Get("Location"), s.baseHost)
-	if err != nil {
-		return err
-	}
-
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received httpsOauth2 data: %s", string(body))
-
-	s.ticket = ticket
-	return nil
+	return s.portalCallback(callback, validateHTTPSOauth2CallbackURL)
 }

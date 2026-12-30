@@ -1,9 +1,10 @@
 # get modules, if they don't change the cache can be used for faster builds
-FROM golang:1.25 AS base
+FROM --platform=$BUILDPLATFORM golang:1.27 AS base
 ENV GO111MODULE=on
 ENV CGO_ENABLED=0
 ENV GOOS=linux
-ENV GOARCH=amd64
+ARG TARGETARCH
+ENV GOARCH=$TARGETARCH
 ARG VERSION=dev
 ARG COMMIT_ID
 # RUN go env -w GOPROXY=https://goproxy.cn,direct

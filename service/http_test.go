@@ -2,22 +2,46 @@ package service
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mythologyli/zju-connect/dial"
+	"github.com/mythologyli/zju-connect/log"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestHTTPProxyLogsOmitRequestCredentials(t *testing.T) {
+	var output bytes.Buffer
+	previous := stdlog.Writer()
+	enabled := log.DebugEnabled()
+	stdlog.SetOutput(&output)
+	log.EnableDebug()
+	defer func() {
+		stdlog.SetOutput(previous)
+		if !enabled {
+			log.DisableDebug()
+		}
+	}()
+	proxy := &httpProxy{client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("upstream unavailable") })}}
+	req := httptest.NewRequest(http.MethodGet, "http://example.test/private-path?ticket=sensitive-ticket", nil)
+	proxy.ServeHTTP(httptest.NewRecorder(), req)
+	if strings.Contains(output.String(), "sensitive-ticket") || strings.Contains(output.String(), "private-path") || !strings.Contains(output.String(), "upstream unavailable") {
+		t.Fatalf("unexpected proxy diagnostic: %s", output.String())
+	}
 }
 
 type trackingBody struct {
@@ -125,5 +149,53 @@ func TestHTTPConnectClosesTargetWhenClientDisconnects(t *testing.T) {
 		t.Fatal("target connection remained readable after proxy client disconnected")
 	} else if timeoutErr, ok := err.(net.Error); ok && timeoutErr.Timeout() {
 		t.Fatal("target connection was not closed after proxy client disconnected")
+	}
+}
+
+func TestHTTPConnectDeliversReplyAfterClientFIN(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	proxy := httptest.NewServer(newHTTPHandler(dial.NewDialer(nil, nil, nil, false, "")))
+	defer proxy.Close()
+	conn, err := net.Dial("tcp", proxy.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	conn.SetDeadline(deadline)
+	target.(*net.TCPListener).SetDeadline(deadline)
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\nrequest", target.Addr(), target.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	up, err := target.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	up.SetDeadline(deadline)
+	header := make([]byte, len("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	if _, err := io.ReadFull(conn, header); err != nil || string(header) != "HTTP/1.1 200 Connection Established\r\n\r\n" {
+		t.Fatalf("CONNECT response %q: %v", header, err)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := io.ReadAll(up)
+	if err != nil || string(payload) != "request" {
+		t.Fatalf("target received %q, %v", payload, err)
+	}
+	if _, err := io.WriteString(up, "reply"); err != nil {
+		t.Fatal(err)
+	}
+	if err := up.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(conn)
+	if err != nil || string(reply) != "reply" {
+		t.Fatalf("client received %q, %v", reply, err)
 	}
 }

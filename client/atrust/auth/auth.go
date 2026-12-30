@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	mathrand "math/rand"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"time"
@@ -48,23 +48,51 @@ func WithSharedParams(extra url.Values) url.Values {
 }
 
 type Cookie struct {
-	Host   string `json:"host"`
-	Scheme string `json:"scheme"`
-	Name   string `json:"name"`
-	Value  string `json:"value"`
+	Host     string        `json:"host"`
+	Scheme   string        `json:"scheme"`
+	Name     string        `json:"name"`
+	Value    string        `json:"value"`
+	Path     string        `json:"path,omitempty"`
+	Domain   string        `json:"domain,omitempty"`
+	Expires  int64         `json:"expires,omitempty"`
+	Secure   bool          `json:"secure,omitempty"`
+	HTTPOnly bool          `json:"http_only,omitempty"`
+	SameSite http.SameSite `json:"same_site,omitempty"`
+	Quoted   bool          `json:"quoted,omitempty"`
 }
 
 type ClientAuthData struct {
 	Cookies           []Cookie        `json:"cookies"`
 	DeviceID          string          `json:"device_id"`
 	MACAddresses      []string        `json:"mac_addresses,omitempty"`
+	ServerVersionHost string          `json:"server_version_host,omitempty"`
 	ServerVersionInfo json.RawMessage `json:"server_version_info,omitempty"`
+}
+
+// BelongsToController uses the same host and scheme rules as cookie restore.
+func (c Cookie) BelongsToController(host string) bool {
+	return c.Scheme == "https" && sameControllerHost(c.Host, host)
 }
 
 type ServerVersionInfo struct {
 	Code int `json:"code"`
 	Data struct {
 		Capacities struct {
+			ReportEnv struct {
+				Version string `json:"version"`
+			} `json:"reportEnv"`
+			ClientResource struct {
+				TunV6 struct {
+					Version string `json:"version"`
+				} `json:"tunv6"`
+				Version string `json:"version"`
+			} `json:"clientResource"`
+			SpaSupportIPv6 struct {
+				Version string `json:"version"`
+			} `json:"spaSupportIPv6"`
+			Tun0RTT struct {
+				Version string `json:"version"`
+			} `json:"tun0rtt"`
 			ZeroRTT struct {
 				Version string `json:"version"`
 			} `json:"zeroRTT"`
@@ -89,14 +117,23 @@ func ParseServerVersionInfo(data []byte) (ServerVersionInfo, error) {
 }
 
 func (i ServerVersionInfo) TCPTunnelZeroRTT() bool {
-	return i.Data.Capacities.ZeroRTT.Version != "" && i.Data.Options.Tun0RTT.Enable
+	return (i.Data.Capacities.Tun0RTT.Version != "" || i.Data.Capacities.ZeroRTT.Version != "") && i.Data.Options.Tun0RTT.Enable
 }
 
 type Session struct {
+	// OnSecurityEvent runs synchronously. Handlers must not re-enter the session.
+	OnSecurityEvent func(SecurityEvent)
+	verifiedConfig  bool
+	antiMITMActive  bool
+	recheckPending  bool
+	lastReport      []byte
+	lastReportSID   string
+
 	ctx          context.Context
 	client       *http.Client
 	deviceID     string
 	macAddresses []string
+	envOverrides map[string]string
 	signKey      []byte
 	username     string
 	totpSecret   string
@@ -111,11 +148,16 @@ type Session struct {
 	pubKeyExp      string
 	antiReplayRand string
 	ticket         string
-	nextService    string
+	loginEnv       loginEnvironment
+	nextStep       authStep
 
 	response         map[string]json.RawMessage
 	challengeHandler authchallenge.Handler
 }
+
+// SecurityRecheckPending requests one non-interactive check after login if
+// the password flow encountered a local anti-MITM diagnostic.
+func (s *Session) SecurityRecheckPending() bool { return s.recheckPending }
 
 func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.DialContextFunc) *Session {
 	return NewSessionContext(context.Background(), server, tlsKeyLogWriter, dialContext...)
@@ -131,8 +173,10 @@ func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Wr
 	if len(dialContext) > 0 && dialContext[0] != nil {
 		tr.DialContext = dialContext[0]
 	}
-	jar, _ := cookiejar.New(nil)
-	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second}
+	jar := newSessionCookieJar(server)
+	// Authentication metadata and device reports belong to the controller.
+	// Never replay their headers or bodies to a redirect target, including on 307.
+	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second, CheckRedirect: stopRedirect}
 
 	return &Session{
 		ctx:      ctx,
@@ -144,14 +188,34 @@ func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Wr
 	}
 }
 
+// WithContext hands authentication state to a new request lifetime. Stop
+// using the previous session after handoff. Refresh commits a new cookie jar.
+func (s Session) WithContext(ctx context.Context) *Session {
+	s.ctx = ctx
+	return &s
+}
+
 func (s *Session) request(req *http.Request) (*http.Response, error) {
+	return s.send(s.client, req)
+}
+
+func stopRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+func (s *Session) send(client *http.Client, req *http.Request) (*http.Response, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(req.Context())
 	stop := context.AfterFunc(s.ctx, cancel)
 
-	resp, err := s.client.Do(req.WithContext(ctx))
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
 		stop()
 		cancel()
+		// Keep credentials and event cursors in the URL out of diagnostics.
+		if requestErr, ok := err.(*url.Error); ok {
+			return nil, requestErr.Err
+		}
 		return nil, err
 	}
 
@@ -182,9 +246,14 @@ type AuthInfo struct {
 type LoginOptions struct {
 	DeviceID         string
 	MACAddresses     []string
+	EnvOverrides     map[string]string
 	Cookies          []Cookie
 	TOTPSecret       string
 	ChallengeHandler authchallenge.Handler
+}
+
+func (s *Session) SetEnvOverrides(overrides map[string]string) {
+	s.envOverrides = maps.Clone(overrides)
 }
 
 type LoginResult struct {
@@ -245,7 +314,7 @@ func (s *Session) withGraphCheckCode(process func(string) (int, error), graphCod
 			return fmt.Errorf("encode aTrust captcha response: %w", err)
 		}
 
-		log.DebugPrintf("graphCheckCode submitted: %s", graphCheckCode)
+		log.DebugPrintf("graphCheckCode submitted")
 
 		graphCheckCodeEnable, err = process(graphCheckCode)
 		if err != nil {
@@ -270,14 +339,25 @@ func (s *Session) GetAuthInfoList() ([]AuthInfo, error) {
 	return list, err
 }
 
+// UnsupportedAuthStepError identifies a required gateway step the client cannot complete.
+type UnsupportedAuthStepError struct {
+	Service string
+	Reason  string
+}
+
+func (e *UnsupportedAuthStepError) Error() string {
+	return fmt.Sprintf("unsupported next authentication service %q: %s", e.Service, e.Reason)
+}
+
 func (s *Session) continueAuth(step authStep) error {
-	for attempt := 0; attempt < maxAuthSteps; attempt++ {
+	for attempt := 0; step.Service != ""; attempt++ {
+		if attempt == maxAuthSteps {
+			return fmt.Errorf("authentication chain exceeded %d steps", maxAuthSteps)
+		}
 		log.DebugPrintf("Continue authentication: service=%s smsMode=%d", step.Service, step.SMSMode)
 
 		var err error
 		switch step.Service {
-		case "":
-			return nil
 		case "auth/authCheck":
 			step, err = s.authCheck()
 		case "auth/sms":
@@ -299,14 +379,21 @@ func (s *Session) continueAuth(step authStep) error {
 		case "auth/token":
 			return fmt.Errorf("token authentication type is missing")
 		default:
-			return fmt.Errorf("unsupported next authentication service: %s", step.Service)
+			reason := "the client has no handler for this gateway step"
+			switch step.Service {
+			case "auth/modifyPwd":
+				reason = "the gateway requires a password change, which this client cannot complete"
+			case "auth/sangforId":
+				reason = "the gateway requires Sangfor ID authentication, which this client cannot complete"
+			}
+			return &UnsupportedAuthStepError{Service: step.Service, Reason: reason}
 		}
 		if err != nil {
 			return err
 		}
 	}
 
-	return fmt.Errorf("authentication chain exceeded %d steps", maxAuthSteps)
+	return nil
 }
 
 func (s *Session) completeSMS(step authStep) (authStep, error) {
@@ -344,18 +431,13 @@ func (s *Session) completeSMS(step authStep) (authStep, error) {
 }
 
 func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, error) {
-	if len(opts.Cookies) > 0 {
-		for _, cookie := range opts.Cookies {
-			c := &http.Cookie{
-				Name:  cookie.Name,
-				Value: cookie.Value,
-			}
-			s.client.Jar.SetCookies(&url.URL{Host: cookie.Host, Scheme: cookie.Scheme}, []*http.Cookie{c})
-		}
-	}
+	s.restoreCookies(opts.Cookies)
 
 	s.deviceID = opts.DeviceID
 	s.macAddresses = opts.MACAddresses
+	if opts.EnvOverrides != nil {
+		s.envOverrides = maps.Clone(opts.EnvOverrides)
+	}
 	s.totpSecret = opts.TOTPSecret
 	s.challengeHandler = opts.ChallengeHandler
 	if s.challengeHandler == nil {
@@ -392,26 +474,29 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		}
 	}
 	if foundAuthInfo == nil {
-		log.Printf("Available authentication methods: %+v", authInfoList)
+		log.Printf("Gateway advertised %d authentication methods", len(authInfoList))
 		return LoginResult{}, fmt.Errorf("auth type/login domain combination not found: auth type: %s, login domain: %s", method.AuthType(), method.LoginDomain())
 	}
 
 	log.Printf("Starting login with auth type: %s, login domain: %s", method.AuthType(), method.LoginDomain())
+	s.nextStep = authStep{}
+	s.ticket, s.loginEnv = "", loginEnvironment{}
 	err = method.login(s, *foundAuthInfo)
 	if err != nil {
 		return LoginResult{}, err
 	}
 
 	err = s.reportEnv()
+	s.ticket, s.loginEnv = "", loginEnvironment{}
 	if err != nil {
 		return LoginResult{}, err
 	}
 
-	nextService := s.nextService
-	if nextService == "" {
-		nextService = "auth/authCheck"
+	step := s.nextStep
+	if step.Service == "" {
+		step.Service = "auth/authCheck"
 	}
-	err = s.continueAuth(authStep{Service: nextService})
+	err = s.continueAuth(step)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -430,18 +515,6 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 }
 
 func sessionCookies(s *Session) (string, []Cookie) {
-	cookies := make([]Cookie, 0)
-	sid := ""
-	for _, cookie := range s.client.Jar.Cookies(&url.URL{Host: s.baseHost, Scheme: "https"}) {
-		if cookie.Name == "sid" {
-			sid = cookie.Value
-		}
-		cookies = append(cookies, Cookie{
-			Host:   s.baseHost,
-			Scheme: "https",
-			Name:   cookie.Name,
-			Value:  cookie.Value,
-		})
-	}
-	return sid, cookies
+	jar := s.client.Jar.(*sessionCookieJar)
+	return jar.snapshot()
 }

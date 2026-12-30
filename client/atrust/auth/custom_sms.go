@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 
@@ -60,14 +59,14 @@ func (s *Session) sendCustomSMS() error {
 	}
 	defer resp.Body.Close()
 
-	body, err = io.ReadAll(resp.Body)
+	body, err = readOKResponse(resp)
 	if err != nil {
 		return err
 	}
-	log.DebugPrintf("Received custom SMS send response: %s", string(body))
+	log.DebugPrintf("Received custom SMS send response: %d bytes", len(body))
 
 	var result struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
 			Tips string `json:"tips"`
@@ -76,8 +75,11 @@ func (s *Session) sendCustomSMS() error {
 	if err := json.Unmarshal(body, &result); err != nil {
 		return err
 	}
-	if result.Code != 0 {
-		return fmt.Errorf("sendCustomSMS failed with code %d: %s", result.Code, result.Message)
+	if result.Code == nil {
+		return fmt.Errorf("sendCustomSMS response missing code")
+	}
+	if *result.Code != 0 {
+		return fmt.Errorf("sendCustomSMS failed with code %d: %s", *result.Code, result.Message)
 	}
 
 	log.Printf("%s: %s", result.Message, result.Data.Tips)
@@ -124,22 +126,25 @@ func (s *Session) customSMSCheckCode(code string, skipSecondaryAuth bool) (authS
 	}
 	defer resp.Body.Close()
 
-	body, err = io.ReadAll(resp.Body)
+	body, err = readOKResponse(resp)
 	if err != nil {
 		return authStep{}, err
 	}
-	log.DebugPrintf("Received custom SMS check response: %s", string(body))
+	log.DebugPrintf("Received custom SMS check response: %d bytes", len(body))
 
 	var result struct {
-		Code    int          `json:"code"`
+		Code    *int         `json:"code"`
 		Message string       `json:"message"`
 		Data    authStepData `json:"data"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return authStep{}, err
 	}
-	if result.Code != 0 {
-		return authStep{}, fmt.Errorf("customSMSCheckCode failed with code %d: %s", result.Code, result.Message)
+	if result.Code == nil {
+		return authStep{}, fmt.Errorf("customSMSCheckCode response missing code")
+	}
+	if *result.Code != 0 {
+		return authStep{}, fmt.Errorf("customSMSCheckCode failed with code %d: %s", *result.Code, result.Message)
 	}
 
 	return authStepFromData(result.Data), nil

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/mythologyli/zju-connect/client/atrust/auth"
 	"io"
 	"net"
 	"strings"
@@ -876,6 +877,68 @@ func TestDialTCPRejectsTCPPrefL3DomainWithoutFallback(t *testing.T) {
 	}
 }
 
+func TestDefaultTCPSelectsDestinationAppWithoutCallerInfo(t *testing.T) {
+	// A caller can supply just the destination, without preselecting an
+	// application or providing any process information.
+	policy := []byte(`{"data":{"appList":{"data":{"appInfo":[{"apps":[
+		{"id":"unrelated","nodeGroupID":"g","accessModel":"L3VPN","addressList":[{"host":"192.0.2.2","port":"443","protocol":"tcp"}]},
+		{"id":"ip-app","nodeGroupID":"g","accessModel":"L3VPN","addressList":[{"host":"192.0.2.80","port":"443","protocol":"tcp"}]},
+		{"id":"wildcard","nodeGroupID":"g","accessModel":"L3VPN","addressList":[{"host":"*.example","port":"443","protocol":"all"}],"excludeAddressList":[{"host":"excluded.example"}]},
+		{"id":"site-app","nodeGroupID":"g","accessModel":"L3VPN","addressList":[{"host":"site.example","port":"443","protocol":"tcp"}]}
+	]}]}}}}`)
+	c := &Client{SID: "test", tcpTunnelZeroRTT: true, BestNodes: map[string]string{"g": "test-node"}}
+	if err := c.parseResource(policy); err != nil {
+		t.Fatal(err)
+	}
+
+	addr := &net.TCPAddr{IP: net.ParseIP("192.0.2.80"), Port: 443}
+	for _, tc := range []struct{ host, appID, dest string }{
+		{"site.example", "site-app", "site.example:443"},
+		{"other.example", "wildcard", "other.example:443"},
+		{"", "ip-app", "192.0.2.80:443"},
+	} {
+		t.Run(tc.appID, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.host != "" {
+				ctx = context.WithValue(ctx, resolve.ContextKeyResolveHost, tc.host)
+			}
+			wire := &recordingConn{}
+			// The recorder captures the actual request and returns EOF instead of a reply.
+			if _, err := c.dialTCP(ctx, addr, func(context.Context, string) (net.Conn, error) { return wire, nil }); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected EOF after handshake write, got %v", err)
+			}
+			if wire.Len() < 7 {
+				t.Fatal("missing TCP authorization request")
+			}
+			payload, err := readTCPProtocolResponse(bufio.NewReader(bytes.NewReader(wire.Bytes()[5:])))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sent map[string]any
+			if err := json.Unmarshal([]byte(payload), &sent); err != nil {
+				t.Fatal(err)
+			}
+			if sent["appId"] != tc.appID || sent["destAddr"] != tc.dest {
+				t.Fatalf("sent appId=%v destAddr=%v, want %s %s", sent["appId"], sent["destAddr"], tc.appID, tc.dest)
+			}
+			if procHash, _ := sent["procHash"].(string); procHash == "" {
+				t.Fatal("missing default procHash in TCP auth request")
+			}
+			if _, exists := sent["env"]; !exists {
+				t.Fatalf("missing default env in TCP auth request")
+			}
+		})
+	}
+
+	excluded := context.WithValue(t.Context(), resolve.ContextKeyResolveHost, "excluded.example")
+	if _, _, _, _, err := c.tcpResource(excluded, addr); !errors.Is(err, client.ErrResourceNotFound) {
+		t.Fatalf("excluded domain must not fall back to an IP rule: %v", err)
+	}
+	if _, _, _, _, err := c.tcpResource(t.Context(), &net.TCPAddr{IP: addr.IP, Port: 8443}); !errors.Is(err, client.ErrResourceNotFound) {
+		t.Fatalf("unmatched port cannot borrow an app ID: %v", err)
+	}
+}
+
 func TestDialTCPRejectsDestinationWithoutTCPResource(t *testing.T) {
 	atrustClient := &Client{resourceIndex: ipresource.New(nil)}
 	_, err := atrustClient.DialTCP(context.Background(), &net.TCPAddr{
@@ -884,5 +947,40 @@ func TestDialTCPRejectsDestinationWithoutTCPResource(t *testing.T) {
 	})
 	if !errors.Is(err, client.ErrResourceNotFound) {
 		t.Fatalf("DialTCP() error = %v, want client.ErrResourceNotFound", err)
+	}
+}
+
+func TestTCPTunnelReadDeliversPrefixOfTruncatedFrame(t *testing.T) {
+	conn := &tcpTunnelConn{reader: bufio.NewReader(bytes.NewReader([]byte{1, 0, 0, 5, 'a', 'b'}))}
+	buf := make([]byte, 10)
+	n, err := conn.Read(buf)
+	if n != 2 || string(buf[:n]) != "ab" || err != nil {
+		t.Fatalf("first read = %d %q %v", n, buf[:n], err)
+	}
+	if n, err = conn.Read(buf); n != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated frame = %d %v", n, err)
+	}
+}
+
+func TestManifestCacheGatewayScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, cachedHost string
+		cookies          []auth.Cookie
+		want             bool
+	}{
+		{"bound", "vpn.example:444", nil, true},
+		{"other port", "vpn.example:443", nil, false},
+		{"other host", "other.example:444", nil, false},
+		{"legacy matching cookies", "", []auth.Cookie{{Host: "vpn.example:444"}}, true},
+		{"unknown legacy", "", nil, false},
+		{"ambiguous legacy", "", []auth.Cookie{{Host: "vpn.example:444"}, {Host: "other.example"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := auth.ClientAuthData{ServerVersionHost: tc.cachedHost, ServerVersionInfo: []byte("{}"), Cookies: tc.cookies}
+			got := cachedManifestForHost(data, "vpn.example:444")
+			if (got != nil) != tc.want {
+				t.Fatalf("cache match = %t, want %t", got != nil, tc.want)
+			}
+		})
 	}
 }

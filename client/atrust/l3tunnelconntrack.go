@@ -14,16 +14,16 @@ import (
 const (
 	defaultConntrackMaxEntries = 16384
 	defaultPendingPacketLimit  = 1024
-	tcpOutboundSynTTL          = 60 * time.Second
-	tcpInboundSynTTL           = 120 * time.Second
+	tcpOutboundSynTTL          = 120 * time.Second
+	tcpInboundSynTTL           = 60 * time.Second
 	tcpSynAckTTL               = 60 * time.Second
-	tcpResetTTL                = 90 * time.Second
+	tcpResetTTL                = 10 * time.Second
 	tcpInboundFirstClosedTTL   = 120 * time.Second
 	tcpOutboundFirstClosedTTL  = 30 * time.Second
 	tcpEstablishedTTL          = 6 * time.Hour
-	udpConntrackTTL            = 120 * time.Second
+	udpConntrackTTL            = 180 * time.Second
 	icmpConntrackTTL           = 30 * time.Second
-	defaultConntrackTTL        = 60 * time.Second
+	defaultConntrackTTL        = 90 * time.Second
 )
 
 const (
@@ -47,6 +47,7 @@ type conntrackAuthJob struct {
 }
 
 type conntrack struct {
+	domain       l3Domain
 	key          string
 	authID       uint64
 	connectToken string
@@ -107,7 +108,7 @@ func (m *conntrackMgr) getByAuthResponseIP(ip authIP) *conntrack {
 	defer m.mu.Unlock()
 	for _, ct := range m.byKey {
 		meta := ct.authMeta
-		if authIPType(meta.atype) == ip.Atype && meta.srcPort == ip.SrcPort && meta.dstPort == ip.DestPort &&
+		if meta.proto == ip.Protocol && authIPType(meta.atype) == ip.Atype && meta.srcPort == ip.SrcPort && meta.dstPort == ip.DestPort &&
 			meta.srcIP.Equal(net.ParseIP(ip.SrcAddr)) && meta.dstIP.Equal(net.ParseIP(ip.DestAddr)) {
 			return ct
 		}
@@ -116,17 +117,27 @@ func (m *conntrackMgr) getByAuthResponseIP(ip authIP) *conntrack {
 }
 
 func (m *conntrackMgr) getOrCreate(key, appID, nodeGroupID string) *conntrack {
+	return m.flowForPacket(packetMeta{key: key}, appID, nodeGroupID)
+}
+
+func (m *conntrackMgr) flowForPacket(meta packetMeta, appID, nodeGroupID string) *conntrack {
+	key := meta.key
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	m.removeExpiredLocked(now)
 	if ct := m.byKey[key]; ct != nil {
-		ct.lastSeen = now
-		m.lru.MoveToBack(ct.lruElement)
-		return ct
+		if ct.appID == appID && ct.nodeGroupID == nodeGroupID && ct.domain == meta.domain {
+			ct.lastSeen = now
+			m.lru.MoveToBack(ct.lruElement)
+			return ct
+		}
+		m.removeLocked(ct, errConntrackEvicted)
 	}
 	m.nextAuthID++
 	ct := &conntrack{
+		domain:      meta.domain,
+		authMeta:    meta,
 		key:         key,
 		authID:      m.nextAuthID,
 		appID:       appID,
@@ -159,15 +170,15 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 	now := m.now()
 	ct.lastSeen = now
 	m.lru.MoveToBack(ct.lruElement)
-	ipPacket := zctcpip.IPv4Packet(packet)
-	if !ipPacket.Valid() {
+	meta, body, err := innerIPPacket(packet)
+	if err != nil {
 		ct.expiresAt = now.Add(defaultConntrackTTL)
 		return true
 	}
-	ct.authMeta.proto = int(ipPacket.Protocol())
-	switch ipPacket.Protocol() {
+	ct.authMeta.proto = meta.proto
+	switch byte(meta.proto) {
 	case zctcpip.TCP:
-		tcpPacket := zctcpip.TCPPacket(ipPacket.Payload())
+		tcpPacket := zctcpip.TCPPacket(body)
 		if !tcpPacket.Valid() {
 			ct.expiresAt = now.Add(defaultConntrackTTL)
 			return true
@@ -180,7 +191,7 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 		ct.expiresAt = now.Add(ct.tcpTTL)
 	case zctcpip.UDP:
 		ct.expiresAt = now.Add(udpConntrackTTL)
-	case zctcpip.ICMP:
+	case zctcpip.ICMP, zctcpip.ICMPv6:
 		ct.expiresAt = now.Add(icmpConntrackTTL)
 	default:
 		ct.expiresAt = now.Add(defaultConntrackTTL)
@@ -266,23 +277,25 @@ func (ct *conntrack) observeTCPFin(flags uint16, direction int) {
 }
 
 func (m *conntrackMgr) markAuth(authID uint64, token string, err error) {
-	m.completeAuth(authID, token, err)
+	_, _, _ = m.completeAuth(authID, token, err)
 }
 
-func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*conntrack, [][]byte) {
+func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*conntrack, packetMeta, [][]byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ct := m.byID[authID]
 	if ct == nil {
-		return nil, nil
+		return nil, packetMeta{}, nil
 	}
 	select {
 	case <-ct.authCh:
-		return nil, nil
+		return nil, packetMeta{}, nil
 	default:
 	}
 	packets := ct.pending
 	ct.pending = nil
+	ct.authDeadline = time.Time{}
+	authMeta := ct.authMeta
 	if token != "" {
 		ct.connectToken = token
 	}
@@ -290,9 +303,9 @@ func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*co
 	close(ct.authCh)
 	if err != nil {
 		m.removeIndexesLocked(ct)
-		return ct, nil
+		return ct, authMeta, nil
 	}
-	return ct, packets
+	return ct, authMeta, packets
 }
 
 func (m *conntrackMgr) cachePacket(ct *conntrack, meta packetMeta, packet []byte) (bool, error) {
@@ -351,9 +364,21 @@ func (m *conntrackMgr) nextAuthBatch(limit int) ([]conntrackAuthJob, bool) {
 	return jobs, more
 }
 
+func (m *conntrackMgr) releaseUnsentAuth(jobs []conntrackAuthJob) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, job := range jobs {
+		ct := job.conntrack
+		if m.byID[ct.authID] == ct && ct.authDeadline.IsZero() && len(ct.pending) != 0 {
+			ct.authStarted = 0
+		}
+	}
+}
+
 func (m *conntrackMgr) markAuthSent(authID uint64, deadline time.Time) {
 	m.mu.Lock()
-	if ct := m.byID[authID]; ct != nil {
+	// A fast retry response can release the reservation before Write returns.
+	if ct := m.byID[authID]; ct != nil && ct.authStarted != 0 {
 		select {
 		case <-ct.authCh:
 		default:
@@ -386,22 +411,30 @@ func (m *conntrackMgr) expireAuth(now time.Time, err error) int {
 	return expired
 }
 
-func (m *conntrackMgr) retryAuth(authID uint64, delay time.Duration) bool {
+func (m *conntrackMgr) retryAuth(authID uint64, status byte, code int64) (time.Duration, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ct := m.byID[authID]
 	if ct == nil {
-		return false
+		return 0, false
 	}
 	select {
 	case <-ct.authCh:
-		return false
+		return 0, false
 	default:
+	}
+	delay := defaultAuthRetryWait
+	if status == authImmediateRetryStatus {
+		delay = 0
+	} else if status == 0x86 && code == 10000008 && ct.authMeta.proto == int(zctcpip.UDP) && ct.authRetryAt.IsZero() {
+		// On a fresh session a concurrent UDP authorization may be deferred.
+		// Retry once sooner, then retain the normal busy backoff for this flow.
+		delay = time.Second
 	}
 	ct.authStarted = 0
 	ct.authDeadline = time.Time{}
 	ct.authRetryAt = m.now().Add(delay)
-	return true
+	return delay, true
 }
 
 func (m *conntrackMgr) remove(key string) {
@@ -436,6 +469,14 @@ func (m *conntrackMgr) removeExpiredLocked(now time.Time) {
 func (m *conntrackMgr) removeOldestLocked() {
 	if element := m.lru.Front(); element != nil {
 		m.removeLocked(element.Value.(*conntrack), errConntrackEvicted)
+	}
+}
+
+func (m *conntrackMgr) discard(ct *conntrack, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.byID[ct.authID] == ct {
+		m.removeLocked(ct, err)
 	}
 }
 

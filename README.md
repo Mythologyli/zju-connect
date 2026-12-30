@@ -216,6 +216,8 @@
 
 + `session-refresh-interval`: aTrust SID 刷新间隔，单位为秒，默认为 `1800`。设置为 `0` 则禁用定时刷新。
 
++ `env-override`: 覆盖 aTrust 终端环境上报字段，格式为 `key=value`（如 `--env-override endpoint.os.family=Linux`，可重复传入；值为合法 JSON 数组/对象时会自动解析，命中策略检查项时将从 `failure` 列表中移除）。TOML 配置键为 `env_override`（字符串数组），环境变量为 `ZJU_CONNECT_ENV_OVERRIDE`（逗号分隔）。
+
 + `auth-info`: 仅获取 aTrust 验证信息而不登录，一般不需要加此参数。可用于查看服务端支持的验证方式
 
 + `trust-device`: 设置当前设备为授信终端（需要已登录的 `-client-data-file`），不启用隧道

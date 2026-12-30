@@ -350,6 +350,70 @@ func TestCLICollectionsOverrideEnvironmentCollections(t *testing.T) {
 	}
 }
 
+func TestEnvOverrideConfiguration(t *testing.T) {
+	configFile := writeConfig(t, `
+env_override = [
+  "endpoint.os.family=Windows",
+  "endpoint.os.arch=amd64"
+]
+`)
+
+	t.Run("TOML", func(t *testing.T) {
+		options, _, err := loadStartupOptions([]string{"--config", configFile}, func() []string { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(options.Config.EnvOverride) != 2 || options.Config.EnvOverride[0] != "endpoint.os.family=Windows" {
+			t.Fatalf("EnvOverride = %v", options.Config.EnvOverride)
+		}
+	})
+
+	t.Run("environment overrides TOML and preserves JSON commas", func(t *testing.T) {
+		options, _, err := loadStartupOptions([]string{"--config", configFile}, func() []string {
+			return []string{`ZJU_CONNECT_ENV_OVERRIDE=endpoint.mac_addresses=["aa:bb","cc:dd"],endpoint.os.family=Linux`}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(options.Config.EnvOverride) != 2 ||
+			options.Config.EnvOverride[0] != `endpoint.mac_addresses=["aa:bb","cc:dd"]` ||
+			options.Config.EnvOverride[1] != "endpoint.os.family=Linux" {
+			t.Fatalf("EnvOverride = %v", options.Config.EnvOverride)
+		}
+	})
+
+	t.Run("CLI overrides environment", func(t *testing.T) {
+		options, _, err := loadStartupOptions([]string{
+			"--config", configFile,
+			"--env-override", "endpoint.os.family=macOS",
+			"-env-override", "endpoint.os.arch=arm64",
+		}, func() []string {
+			return []string{"ZJU_CONNECT_ENV_OVERRIDE=endpoint.os.family=Linux"}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(options.Config.EnvOverride) != 2 ||
+			options.Config.EnvOverride[0] != "endpoint.os.family=macOS" ||
+			options.Config.EnvOverride[1] != "endpoint.os.arch=arm64" {
+			t.Fatalf("EnvOverride = %v", options.Config.EnvOverride)
+		}
+	})
+
+	t.Run("invalid entries rejected", func(t *testing.T) {
+		for _, bad := range [][]string{
+			{"--env-override", "missing-equals"},
+			{"--env-override", "=value"},
+			{"--env-override", "endpoint..family=Linux"},
+			{"--env-override", "endpoint.os=Linux", "--env-override", "endpoint.os.family=Windows"},
+		} {
+			if _, _, err := loadStartupOptions(bad, func() []string { return nil }); err == nil {
+				t.Fatalf("expected error for %v", bad)
+			}
+		}
+	})
+}
+
 func writeConfig(t *testing.T, contents string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.toml")

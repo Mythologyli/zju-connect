@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"net"
 	"strings"
 	"testing"
 )
@@ -18,7 +19,7 @@ func TestReadIPTunnelResponses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readIPTunnelResponses() error = %v", err)
 	}
-	if got := ip.String(); got != "10.249.8.102" {
+	if got := ip[0].String(); got != "10.249.8.102" {
 		t.Fatalf("VIP = %s, want 10.249.8.102", got)
 	}
 }
@@ -89,5 +90,40 @@ func TestParseIPAuthResponseUsesResponseCode(t *testing.T) {
 				t.Fatalf("parseIPAuthResponse() error = %v, want message %q", err, test.wantErrMsg)
 			}
 		})
+	}
+}
+
+func TestReadInitialVIPsByAddressFamily(t *testing.T) {
+	v4, v6 := net.ParseIP("192.0.2.1").To4(), net.ParseIP("2001:db8::1").To16()
+	for _, tc := range []struct {
+		kind      byte
+		addresses []net.IP
+	}{{4, []net.IP{v6}}, {5, []net.IP{v4, v6}}} {
+		response := []byte{5, 0xd0, 0x53, 0, 0, 2, '{', '}', 5, 0, 0, tc.kind}
+		for _, ip := range tc.addresses {
+			response = append(response, ip...)
+		}
+		response = append(response, 0, 0)
+		got, err := readIPTunnelResponses(bytes.NewReader(response))
+		if err != nil || len(got) != len(tc.addresses) {
+			t.Fatalf("addresses = %v, err=%v", got, err)
+		}
+		for i := range got {
+			if !got[i].Equal(tc.addresses[i]) {
+				t.Fatalf("wrong address family %v", got)
+			}
+		}
+	}
+}
+
+func TestInitialVIPAddressFamilyCapability(t *testing.T) {
+	for _, test := range []struct {
+		enable          bool
+		requested, want byte
+	}{{false, 4, 1}, {false, 6, 1}, {true, 1, 1}, {true, 4, 4}, {true, 6, 6}, {true, 0, 1}} {
+		c := &Client{l3AddressFamilies: test.enable}
+		if got := c.initialAddressType(test.requested); got != test.want {
+			t.Fatalf("%+v got %d", test, got)
+		}
 	}
 }

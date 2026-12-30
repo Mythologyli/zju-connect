@@ -88,42 +88,47 @@ func (s *Session) pswImpl(username, password, loginDomain, graphCheckCode string
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received psw: %s", string(body))
+	body, err := readOKResponse(resp)
+	if err != nil {
+		return 0, err
+	}
+	log.DebugPrintf("Received psw: %d bytes", len(body))
 
 	var re struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
-			Ticket               string `json:"ticket"`
-			GraphCheckCodeEnable int    `json:"graphCheckCodeEnable"`
-			NextService          string `json:"nextService"`
-			AntiReplayRand       string `json:"antiReplayRand"`
+			loginTicket
+			GraphCheckCodeEnable int `json:"graphCheckCodeEnable"`
+			authStepData
+			AntiReplayRand string `json:"antiReplayRand"`
 		} `json:"data"`
 	}
 	err = json.Unmarshal(body, &re)
 	if err != nil {
 		return 0, err
 	}
-	if re.Code != 0 {
+	if re.Code == nil {
+		return 0, fmt.Errorf("pswImpl response missing code")
+	}
+	if *re.Code != 0 {
 		if re.Data.GraphCheckCodeEnable == 1 {
 			return re.Data.GraphCheckCodeEnable, nil
 		}
-		return 0, fmt.Errorf("password authentication failed with code %d: %s", re.Code, re.Message)
+		return 0, fmt.Errorf("password authentication failed with code %d: %s", *re.Code, re.Message)
 	}
-	log.DebugPrintf("Parsed psw: %+v", re)
 
 	if re.Data.Ticket == "" && re.Data.GraphCheckCodeEnable == 0 {
 		return 0, fmt.Errorf("password authentication succeeded without a ticket")
 	}
-	s.ticket = re.Data.Ticket
+	s.ticket, s.loginEnv = re.Data.Ticket, re.Data.Env
 
-	s.nextService = re.Data.NextService
+	s.nextStep = authStepFromData(re.Data.authStepData)
 	// The server issues a fresh antiReplayRand; the challenge token must use it (stale -> 75500000).
 	if re.Data.AntiReplayRand != "" {
 		s.antiReplayRand = re.Data.AntiReplayRand
 	}
-	log.DebugPrintf("After psw: nextService=%s antiReplayRand=%s", s.nextService, s.antiReplayRand)
+	log.DebugPrintf("After psw: nextService=%s", s.nextStep.Service)
 
 	return re.Data.GraphCheckCodeEnable, nil
 }

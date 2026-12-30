@@ -84,3 +84,51 @@ func TestBindAuthDeviceWithoutQuota(t *testing.T) {
 		t.Fatalf("unexpected next step: %+v", step)
 	}
 }
+
+func TestBindRejectsDuplicateOrStillRestrictedDevices(t *testing.T) {
+	for _, selection := range []string{"1,1", "1,2"} {
+		t.Run(selection, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				fmt.Fprint(w, `{"code":0,"data":{"bindStatus":1,"curBindNum":3,"bindNumLimit":2,"trustedDeviceList":[{"id":"a"},{"id":"b"}]}}`)
+			}))
+			defer server.Close()
+			session := newTLSTestSession(server)
+			session.challengeHandler = authchallenge.HandlerFuncs{Code: func(authchallenge.CodeChallenge) (authchallenge.CodeResponse, error) {
+				return authchallenge.CodeResponse{Code: selection}, nil
+			}}
+			if _, err := session.bindAuthDevice(); err == nil {
+				t.Fatal("expected binding error")
+			}
+			want := 2
+			if selection == "1,1" {
+				want = 1
+			}
+			if calls != want {
+				t.Fatalf("requests = %d, want %d", calls, want)
+			}
+		})
+	}
+}
+
+func TestAuthChainStepLimit(t *testing.T) {
+	for _, steps := range []int{maxAuthSteps - 1, maxAuthSteps, maxAuthSteps + 1} {
+		t.Run(fmt.Sprint(steps), func(t *testing.T) {
+			requests := 0
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				next := "auth/accessCheck"
+				if requests == steps {
+					next = ""
+				}
+				fmt.Fprintf(w, `{"code":0,"data":{"nextService":%q}}`, next)
+			}))
+			defer server.Close()
+			err := newTLSTestSession(server).continueAuth(authStep{Service: "auth/accessCheck"})
+			if (err != nil) != (steps > maxAuthSteps) || requests != min(steps, maxAuthSteps) {
+				t.Fatalf("requests=%d err=%v", requests, err)
+			}
+		})
+	}
+}

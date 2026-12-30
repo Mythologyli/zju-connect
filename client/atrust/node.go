@@ -1,10 +1,13 @@
 package atrust
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"maps"
+	"net"
+	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/mythologyli/zju-connect/client"
@@ -54,14 +57,20 @@ func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, 
 	bestNodes := make(map[string]string)
 	for group, nodes := range nodeGroups {
 		if len(nodes) > 0 {
-			var pingList []*ping.TCPing
-			var chList []<-chan struct{}
+			type probe struct {
+				node string
+				ping *ping.TCPing
+				done <-chan struct{}
+			}
+			var probes []probe
 
 			for _, node := range nodes {
-				parts := strings.Split(node, ":")
-				host := parts[0]
-				port, err := strconv.Atoi(parts[1])
-				if err != nil {
+				host, portString, err := net.SplitHostPort(node)
+				if err != nil || host == "" {
+					continue
+				}
+				port, err := strconv.Atoi(portString)
+				if err != nil || port < 1 || port > 65535 {
 					continue
 				}
 
@@ -78,34 +87,78 @@ func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, 
 				}
 				tcping.SetTarget(&target)
 
-				pingList = append(pingList, tcping)
-				ch := tcping.StartWithContext(ctx)
-				chList = append(chList, ch)
+				probes = append(probes, probe{node: node, ping: tcping, done: tcping.StartWithContext(ctx)})
 			}
 
-			for _, ch := range chList {
-				<-ch
+			type candidate struct {
+				node  string
+				score time.Duration
 			}
-
-			bestScore := time.Duration(0)
-			bestNode := ""
-			for i, tcping := range pingList {
-				result := tcping.Result()
-				score, reachable := nodeProbeScore(result)
-				if reachable && (bestScore == 0 || score < bestScore) {
-					bestNode = nodes[i]
-					bestScore = score
+			var candidates []candidate
+			for _, probe := range probes {
+				<-probe.done
+				if score, reachable := nodeProbeScore(probe.ping.Result()); reachable {
+					candidates = append(candidates, candidate{probe.node, score})
 				}
 			}
-
-			if bestNode != "" {
-				bestNodes[group] = bestNode
-				log.Printf("Best node in group %s: %s with quality score %d ms", group, bestNode, bestScore.Milliseconds())
+			sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].score < candidates[j].score })
+			for _, c := range candidates {
+				if ctx.Err() != nil {
+					return bestNodes
+				}
+				if !nodeServiceHealthy(ctx, c.node, dialContext, keyLogWriter) {
+					continue
+				}
+				bestNodes[group] = c.node
+				log.Printf("Best node in group %s: %s with quality score %d ms", group, c.node, c.score.Milliseconds())
+				break
 			}
 		}
 	}
 
 	return bestNodes
+}
+
+const nodePingResult = "This is the packet return data used by TCP test \n"
+
+func nodeServiceHealthy(parent context.Context, node string, dial client.DialContextFunc, keyLogWriter io.Writer) bool {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	conn, err := dialTLSWith(ctx, dial, "tcp", node, tunnelTLSConfig(keyLogWriter))
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return false
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if _, err := conn.Write([]byte{5, 1, 0x85}); err != nil {
+		return false
+	}
+	return readNodePing(conn)
+}
+
+// Some appliances (including 2.5.16) return the test payload directly.
+// Both variants must return the full, exact probe response.
+func readNodePing(r io.Reader) bool {
+	var response [len(nodePingResult)]byte
+	if _, err := io.ReadFull(r, response[:2]); err != nil {
+		return false
+	}
+	rest := response[2:]
+	if response[0] == 5 && response[1] == 0x85 {
+		rest = response[:]
+	} else if string(response[:2]) != nodePingResult[:2] {
+		return false
+	}
+	_, err := io.ReadFull(r, rest)
+	return err == nil && bytes.Equal(response[:], []byte(nodePingResult))
 }
 
 func nodeProbeScore(result *ping.Result) (time.Duration, bool) {
@@ -130,16 +183,31 @@ func (c *Client) updateBestNodes(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 		}
 
-		bestNodes := getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
-		c.BestNodesRWMutex.Lock()
-		c.BestNodes = bestNodes
-		c.BestNodesRWMutex.Unlock()
-
-		c.l3TunnelMu.Lock()
-		tunnel := c.l3Tunnel
-		c.l3TunnelMu.Unlock()
-		if tunnel != nil {
-			tunnel.evictStaleConns(bestNodes, c.MajorNodeGroup)
+		c.BestNodesRWMutex.RLock()
+		groups, revision := c.NodeGroups, c.nodeRevision
+		c.BestNodesRWMutex.RUnlock()
+		best := getBestNodes(ctx, groups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
+		if ctx.Err() != nil {
+			return
 		}
+		c.BestNodesRWMutex.Lock()
+		if ctx.Err() != nil || c.nodeRevision != revision {
+			c.BestNodesRWMutex.Unlock()
+			continue
+		}
+		best = retainReachableNodes(groups, c.BestNodes, best)
+		if maps.Equal(c.BestNodes, best) {
+			c.BestNodesRWMutex.Unlock()
+			continue
+		}
+		c.BestNodes = best
+		c.nodeRevision++
+
+		c.BestNodesRWMutex.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+
+		c.evictStaleNodes()
 	}
 }

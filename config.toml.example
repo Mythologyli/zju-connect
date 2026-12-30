@@ -69,5 +69,9 @@ update_best_nodes_interval = 300
 session_refresh_interval = 1800 # aTrust authConfig refresh interval in seconds; 0 disables
 sid = ""
 device_id = ""
+env_override = [
+#    "endpoint.os.family=Linux",
+#    "endpoint.os.arch=amd64"
+]
 sign_key = ""
 resource_file = ""

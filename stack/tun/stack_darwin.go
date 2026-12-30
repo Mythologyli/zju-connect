@@ -2,20 +2,18 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"sync"
-	"syscall"
 
 	tun "github.com/mythologyli/sing-tun"
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
 	"github.com/mythologyli/zju-connect/log"
-	"golang.org/x/sys/unix"
-	"inet.af/netaddr"
 )
 
 type Endpoint struct {
@@ -28,12 +26,9 @@ type Endpoint struct {
 	writeLock sync.Mutex
 	configMu  sync.RWMutex
 	ip        net.IP
+	ip6       net.IP
 
-	ipSetBuilder netaddr.IPSetBuilder
-	ipSet        *netaddr.IPSet
-
-	tcpDialer *net.Dialer
-	udpDialer *net.Dialer
+	dnsServices []string
 }
 
 func (ep *Endpoint) Write(buf []byte) error {
@@ -53,16 +48,15 @@ func (ep *Endpoint) Read(buf []byte) (int, error) {
 }
 
 func (s *Stack) AddRoute(target string) error {
-	command := exec.Command("route", "-n", "add", "-net", target, "-interface", s.endpoint.ifceName)
-	err := command.Run()
+	prefix, err := netip.ParsePrefix(target)
 	if err != nil {
 		return err
 	}
-
-	s.endpoint.ipSetBuilder.AddPrefix(netaddr.MustParseIPPrefix(target))
-	s.endpoint.ipSet, _ = s.endpoint.ipSetBuilder.IPSet()
-
-	return nil
+	flag := "-net"
+	if prefix.Addr().Is6() {
+		flag = "-inet6"
+	}
+	return exec.Command("route", "-n", "add", flag, target, "-interface", s.endpoint.ifceName).Run()
 }
 
 func (s *Stack) AddDnsServer(dnsServer string, targetHost string) error {
@@ -91,24 +85,29 @@ func NewStack(vpnClient client.Client, dnsHijack, fakeIP bool, ipResources []cli
 	s := &Stack{}
 	s.ipResources = ipResources
 	s.fakeIP = fakeIP
+	s.dnsHijack = dnsHijack
 	s.endpoint = &Endpoint{
 		client: vpnClient,
 	}
-	s.endpoint.ipSetBuilder = netaddr.IPSetBuilder{}
 
 	s.endpoint.ip, err = vpnClient.IP()
 	if err != nil {
 		return nil, err
 	}
-	ipPrefix, _ := netip.ParsePrefix(s.endpoint.ip.String() + "/32")
+	v4, v6, err := tunAddresses(s.endpoint.ip, vpnClient)
+	if err != nil {
+		return nil, err
+	}
+	if len(v6) > 0 {
+		s.endpoint.ip6 = net.IP(v6[0].Addr().AsSlice())
+	}
 	tunName := "utun0"
 	tunName = tun.CalculateInterfaceName(tunName)
 	tunOptions := tun.Options{
-		Name: tunName,
-		MTU:  MTU,
-		Inet4Address: []netip.Prefix{
-			ipPrefix,
-		},
+		Name:         tunName,
+		MTU:          MTU,
+		Inet4Address: v4,
+		Inet6Address: v6,
 		// Inet4Address and Inet4RouteAddress must be set concurrently if we want to enable AutoRoute
 		// otherwise the sing-tun will add weird router
 		AutoRoute: false,
@@ -131,36 +130,6 @@ func NewStack(vpnClient client.Client, dnsHijack, fakeIP bool, ipResources []cli
 	s.endpoint.ifceIndex = netIfce.Index
 	log.Printf("Interface Name: %s, index %d\n", tunName, netIfce.Index)
 
-	// We need this dialer to bind to device otherwise packets will not be sent via TUN
-	// Doesn't work on macOS. See  https://github.com/Mythologyli/zju-connect/pull/44#issuecomment-1784050022
-	s.endpoint.tcpDialer = &net.Dialer{
-		LocalAddr: &net.TCPAddr{
-			IP:   s.endpoint.ip,
-			Port: 0,
-		},
-		Control: func(network, address string, c syscall.RawConn) error { // By ChenXuzheng
-			return c.Control(func(fd uintptr) {
-				if err = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVIF, s.endpoint.ifceIndex); err != nil {
-					log.Println("Warning: failed to bind to interface", s.endpoint.ifceName)
-				}
-			})
-		},
-	}
-
-	// Doesn't work on macOS. See  https://github.com/Mythologyli/zju-connect/pull/44#issuecomment-1784050022
-	s.endpoint.udpDialer = &net.Dialer{
-		LocalAddr: &net.UDPAddr{
-			IP:   s.endpoint.ip,
-			Port: 0,
-		},
-		Control: func(network, address string, c syscall.RawConn) error { // By ChenXuzheng
-			return c.Control(func(fd uintptr) {
-				if err = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVIF, s.endpoint.ifceIndex); err != nil {
-					log.Println("Warning: failed to bind to interface", s.endpoint.ifceName)
-				}
-			})
-		},
-	}
 	if dnsHijack {
 		dnsServers, err := hook_func.ListNetworkServices()
 		if err != nil {
@@ -169,35 +138,98 @@ func NewStack(vpnClient client.Client, dnsHijack, fakeIP bool, ipResources []cli
 		for _, dnsServer := range dnsServers {
 			if hook_func.SetDNSServerWithHook(dnsServer, s.endpoint.ip.String()) != nil {
 				log.Println("Warning: failed to set DNS server", s.endpoint.ifceName)
+			} else {
+				s.endpoint.dnsServices = append(s.endpoint.dnsServices, dnsServer)
 			}
 		}
 	}
 	client.RegisterIPUpdateHandler(vpnClient, s.updateIP)
+	client.RegisterIPv6UpdateHandler(vpnClient, s.updateIPv6)
 	return s, nil
 }
 
 func (s *Stack) updateIP(ip net.IP) error {
-	newIP := ip.To4()
-	if newIP == nil {
+	next, ok := netip.AddrFromSlice(ip.To4())
+	if !ok {
 		return fmt.Errorf("virtual IP update is not IPv4")
 	}
-	s.endpoint.configMu.Lock()
-	defer s.endpoint.configMu.Unlock()
-	oldIP := append(net.IP(nil), s.endpoint.ip...)
-	if oldIP.Equal(newIP) {
+	return s.replaceVIP(next)
+}
+
+func (s *Stack) replaceVIP(next netip.Addr) error {
+	ep := s.endpoint
+	ep.configMu.Lock()
+	defer ep.configMu.Unlock()
+	primary, _ := netip.AddrFromSlice(ep.ip)
+	old, _ := netip.AddrFromSlice(ep.ip.To4())
+	if next.Is6() {
+		old, _ = netip.AddrFromSlice(ep.ip6)
+	}
+	add := func(a netip.Addr) error {
+		args := []string{ep.ifceName, "inet", a.String(), a.String(), "netmask", "255.255.255.255", "alias"}
+		if a.Is6() {
+			args = []string{ep.ifceName, "inet6", a.String(), "prefixlen", "128", "alias"}
+		}
+		out, err := exec.Command("ifconfig", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("add TUN address %s: %w: %s", a, err, out)
+		}
 		return nil
 	}
-	add := exec.Command("ifconfig", s.endpoint.ifceName, "inet", newIP.String(), newIP.String(), "netmask", "255.255.255.255", "alias")
-	if output, err := add.CombinedOutput(); err != nil {
-		return fmt.Errorf("add virtual IP: %w: %s", err, output)
+	remove := func(a netip.Addr) error {
+		family := "inet"
+		if a.Is6() {
+			family = "inet6"
+		}
+		out, err := exec.Command("ifconfig", ep.ifceName, family, a.String(), "-alias").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("remove TUN address %s: %w: %s", a, err, out)
+		}
+		return nil
 	}
-	del := exec.Command("ifconfig", s.endpoint.ifceName, "inet", oldIP.String(), "-alias")
-	if output, err := del.CombinedOutput(); err != nil {
-		_ = exec.Command("ifconfig", s.endpoint.ifceName, "inet", newIP.String(), "-alias").Run()
-		return fmt.Errorf("remove old virtual IP: %w: %s", err, output)
+	var dns func(netip.Addr, netip.Addr) error
+	if len(ep.dnsServices) > 0 {
+		dns = ep.moveDNS
 	}
-	s.endpoint.ip = append(net.IP(nil), newIP...)
-	s.endpoint.tcpDialer.LocalAddr = &net.TCPAddr{IP: append(net.IP(nil), newIP...)}
-	s.endpoint.udpDialer.LocalAddr = &net.UDPAddr{IP: append(net.IP(nil), newIP...)}
+	primary, err := migrateVIP(primary.Unmap(), old.Unmap(), next, add, remove, dns)
+	if err != nil {
+		return err
+	}
+	ep.ip = net.IP(primary.AsSlice())
+	if next.Is6() {
+		ep.ip6 = net.IP(next.AsSlice())
+	}
 	return nil
+}
+
+func (ep *Endpoint) moveDNS(old, next netip.Addr) error {
+	for i, service := range ep.dnsServices {
+		if err := hook_func.SetDNSServer(service, next.String()); err != nil {
+			for _, changed := range ep.dnsServices[:i+1] {
+				err = errors.Join(err, hook_func.SetDNSServer(changed, old.String()))
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Stack) RemoveRoute(target string) error {
+	prefix, err := netip.ParsePrefix(target)
+	if err != nil {
+		return err
+	}
+	flag := "-net"
+	if prefix.Addr().Is6() {
+		flag = "-inet6"
+	}
+	return exec.Command("route", "-n", "delete", flag, target, "-interface", s.endpoint.ifceName).Run()
+}
+
+func (s *Stack) updateIPv6(ip net.IP) error {
+	next, ok := netip.AddrFromSlice(ip)
+	if !ok || !next.Is6() || next.Is4In6() {
+		return fmt.Errorf("invalid IPv6 virtual address %v", ip)
+	}
+	return s.replaceVIP(next)
 }

@@ -10,7 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
+
 	"time"
 
 	"github.com/mythologyli/zju-connect/log"
@@ -25,6 +25,13 @@ const (
 type bufferedProxyConn struct {
 	net.Conn
 	reader *bufio.Reader
+}
+
+func (c *bufferedProxyConn) CloseWrite() error {
+	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 func (c *bufferedProxyConn) Read(p []byte) (int, error) {
@@ -118,85 +125,84 @@ func readHTTPProxyConnectResponse(conn net.Conn) (net.Conn, error) {
 	return &bufferedProxyConn{Conn: conn, reader: reader}, nil
 }
 
-func (d *Dialer) dialDirectWithSocksProxy(ctx context.Context, network, usedAddr string, isIP bool) (net.Conn, error) {
-	goDialer := &net.Dialer{}
-	goDial := goDialer.DialContext
-
-	log.Printf("%s -> PROXY[%s]", usedAddr, d.dialDirectSocksProxy)
-	conn, err := goDial(ctx, "tcp", d.dialDirectSocksProxy)
+func (d *Dialer) dialDirectWithSocksProxy(ctx context.Context, network, address string, isIP bool) (net.Conn, error) {
+	if network != "tcp" {
+		return nil, fmt.Errorf("SOCKS upstream does not support %s", network)
+	}
+	host, p, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
-	_, err = conn.Write(statute.NewMethodRequest(statute.VersionSocks5, []byte{statute.MethodNoAuth}).Bytes())
+	port, err := strconv.ParseUint(p, 10, 16)
+	if err != nil {
+		return nil, fmt.Errorf("SOCKS target port: %w", err)
+	}
+	dst := statute.AddrSpec{Port: int(port)}
+	if ip := net.ParseIP(host); ip != nil {
+		dst.IP = ip
+		if ip.To4() != nil {
+			dst.AddrType = statute.ATYPIPv4
+		} else {
+			dst.AddrType = statute.ATYPIPv6
+		}
+	} else if isIP || host == "" || len(host) > 255 {
+		return nil, fmt.Errorf("invalid SOCKS target %q", host)
+	} else {
+		dst.AddrType = statute.ATYPDomain
+		dst.FQDN = host
+	}
+	deadlineCtx, cancel := context.WithTimeout(ctx, httpProxyHandshakeTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(deadlineCtx, "tcp", d.dialDirectSocksProxy)
 	if err != nil {
 		return nil, err
 	}
-	methodReply, err := statute.ParseMethodReply(conn)
-	if err != nil || methodReply.Method != statute.MethodNoAuth || methodReply.Ver != statute.VersionSocks5 {
-		return nil, errors.New("SOCKS5 METHOD ERROR")
-	}
-
-	parts := strings.Split(usedAddr, ":")
-	dstAddr := statute.AddrSpec{}
-	if isIP {
-		if len(parts) > 2 {
-			dstAddr.AddrType = statute.ATYPIPv6
-			dstAddr.IP = net.ParseIP(strings.TrimSuffix(usedAddr, ":"+parts[len(parts)-1]))
-			if dstAddr.IP == nil {
-				return nil, errors.New("Invalid address for socks proxy: " + usedAddr)
-			}
-			dstAddr.Port, err = strconv.Atoi(parts[len(parts)-1])
-			if err != nil {
-				return nil, errors.New("Invalid port for socks proxy: " + usedAddr)
-			}
-		} else if len(parts) == 2 {
-			dstAddr.AddrType = statute.ATYPIPv4
-			dstAddr.IP = net.ParseIP(parts[0])
-			if dstAddr.IP == nil {
-				return nil, errors.New("Invalid address for socks proxy: " + usedAddr)
-			}
-			dstAddr.Port, err = strconv.Atoi(parts[1])
-			if err != nil {
-				return nil, errors.New("Invalid port for socks proxy: " + usedAddr)
-			}
-		} else {
-			return nil, errors.New("Invalid address for socks proxy: " + usedAddr)
+	ok := false
+	defer func() {
+		if !ok {
+			_ = conn.Close()
 		}
-	} else {
-		if len(parts) == 2 {
-			dstAddr.AddrType = statute.ATYPDomain
-			dstAddr.FQDN = parts[0]
-			dstAddr.Port, err = strconv.Atoi(parts[1])
-			if err != nil {
-				return nil, errors.New("Invalid port for socks proxy: " + usedAddr)
-			}
-		} else {
-			return nil, errors.New("Invalid address for socks proxy: " + usedAddr)
+	}()
+	deadline, _ := deadlineCtx.Deadline()
+	if err = conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(deadlineCtx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	write := func(data []byte) error {
+		n, err := conn.Write(data)
+		if err == nil && n != len(data) {
+			return io.ErrShortWrite
 		}
+		return err
 	}
-	var command byte
-	if network == "tcp" {
-		command = statute.CommandConnect
-	} else {
-		// not support yet!
-		command = statute.CommandAssociate
+	if err := write(statute.NewMethodRequest(statute.VersionSocks5, []byte{statute.MethodNoAuth}).Bytes()); err != nil {
+		return nil, err
 	}
-	req := statute.Request{
-		Version:  statute.VersionSocks5,
-		Command:  command,
-		Reserved: 0,
-		DstAddr:  dstAddr,
-	}
-	_, err = conn.Write(req.Bytes())
+	method, err := statute.ParseMethodReply(conn)
 	if err != nil {
+		return nil, errors.Join(err, deadlineCtx.Err())
+	}
+	if method.Ver != statute.VersionSocks5 || method.Method != statute.MethodNoAuth {
+		return nil, fmt.Errorf("upstream SOCKS method rejected: %d", method.Method)
+	}
+	req := statute.Request{Version: statute.VersionSocks5, Command: statute.CommandConnect, DstAddr: dst}
+	if err := write(req.Bytes()); err != nil {
 		return nil, err
 	}
 	reply, err := statute.ParseReply(conn)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, deadlineCtx.Err())
 	}
 	if reply.Version != statute.VersionSocks5 || reply.Response != statute.RepSuccess {
-		return nil, errors.New("SOCKS5 CONNECT ERROR")
+		return nil, fmt.Errorf("upstream SOCKS CONNECT failed: %d", reply.Response)
 	}
+	if !stop() {
+		return nil, deadlineCtx.Err()
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	ok = true
 	return conn, nil
 }

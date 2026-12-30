@@ -13,7 +13,10 @@ import (
 	"github.com/things-go/go-socks5"
 )
 
-func ServeSocks5(bindAddr string, dialer *dial.Dialer, resolver *resolve.Resolver, user string, password string) {
+func ServeSocks5(bindAddr string, dialer *dial.Dialer, resolver *resolve.Resolver, user string, password string) error {
+	if (user == "") != (password == "") {
+		return errors.New("SOCKS5 authentication requires both username and password")
+	}
 	var authMethods []socks5.Authenticator
 	if user != "" && password != "" {
 		authMethods = append(authMethods, socks5.UserPassAuthenticator{
@@ -26,33 +29,50 @@ func ServeSocks5(bindAddr string, dialer *dial.Dialer, resolver *resolve.Resolve
 		authMethods = append(authMethods, socks5.NoAuthAuthenticator{})
 	}
 
-	server := socks5.NewServer(
-		socks5.WithAuthMethods(authMethods),
-		socks5.WithResolver(resolver),
-		socks5.WithDial(dialer.DialIPPort),
-		socks5.WithLogger(socks5.NewLogger(log.NewLogger("[SOCKS5] "))),
-	)
+	lifetime, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := newSocksServer(lifetime, dialer, resolver, authMethods)
 
 	log.Printf("SOCKS5 server listening on %s", bindAddr)
 
 	listener, err := net.Listen("tcp", bindAddr)
 	if err != nil {
-		panic("SOCKS5 listen failed: " + err.Error())
+		return err
 	}
 
-	hook_func.RegisterTerminalFunc("CloseSocks5Listener", func(ctx context.Context) error {
+	defer listener.Close()
+	if !hook_func.RegisterTerminalFunc("CloseSocks5Listener", func(ctx context.Context) error {
+		cancel()
 		log.Println("Closing SOCKS5 listener...")
 		if err := listener.Close(); err != nil {
 			return fmt.Errorf("close SOCKS5 listener failed: %w", err)
 		}
 		return nil
-	})
+	}) {
+		return nil
+	}
 
-	if err = server.Serve(listener); err != nil {
+	if err = server.Serve(serviceListener{listener, lifetime}); err != nil {
 		if errors.Is(err, net.ErrClosed) {
 			log.Println("SOCKS5 server closed")
 		} else {
-			log.Println("SOCKS5 listen failed: " + err.Error())
+			return err
 		}
 	}
+	return nil
+}
+
+func newSocksServer(lifetime context.Context, dialer *dial.Dialer, resolver *resolve.Resolver, methods []socks5.Authenticator) *socks5.Server {
+	dialTarget := serviceDial(lifetime, dialer.Dial)
+	return socks5.NewServer(
+		socks5.WithAuthMethods(methods),
+		socks5.WithResolver(resolver),
+		socks5.WithDial(func(_ context.Context, network, addr string) (net.Conn, error) {
+			return dialTarget(lifetime, network, addr)
+		}),
+		socks5.WithDialAndRequest(func(ctx context.Context, network, addr string, _ *socks5.Request) (net.Conn, error) {
+			return dialTarget(ctx, network, addr)
+		}),
+		socks5.WithLogger(socks5.NewLogger(log.NewLogger("[SOCKS5] "))),
+	)
 }

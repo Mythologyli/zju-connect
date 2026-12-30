@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +21,7 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 	persisted := make(chan []byte, 1)
 	retried := make(chan struct{})
 	calls := 0
-	c.startSessionRefresh(func(ctx context.Context) (auth.LoginResult, error) {
+	c.startSessionMonitor(sessionMonitor{refresh: func(ctx context.Context) (auth.LoginResult, error) {
 		calls++
 		if calls == 1 {
 			return auth.LoginResult{SID: "new", Cookies: []auth.Cookie{{Name: "sid", Value: "new"}}}, nil
@@ -30,13 +29,13 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 		close(retried)
 		<-ctx.Done()
 		return auth.LoginResult{}, ctx.Err()
-	}, auth.ClientAuthData{DeviceID: "device", ServerVersionInfo: json.RawMessage(`{"code":0}`)}, func(data []byte) error {
+	}, data: auth.ClientAuthData{DeviceID: "device", ServerVersionInfo: json.RawMessage(`{"code":0}`)}, save: func(data []byte) error {
 		if sid, err := c.sessionSID(); sid != "new" || err != nil {
 			t.Errorf("published SID = %q, %v", sid, err)
 		}
 		persisted <- data
 		return nil
-	}, time.Millisecond)
+	}, interval: time.Millisecond})
 	select {
 	case <-retried:
 	case <-c.refreshDone:
@@ -72,7 +71,7 @@ func TestSessionRefreshPreservesSIDOnTransientFailureAndCancels(t *testing.T) {
 	defer c.Close()
 	second := make(chan struct{})
 	calls := 0
-	c.startSessionRefresh(func(ctx context.Context) (auth.LoginResult, error) {
+	c.startSessionMonitor(sessionMonitor{refresh: func(ctx context.Context) (auth.LoginResult, error) {
 		calls++
 		if calls == 1 {
 			return auth.LoginResult{}, errors.New("temporary network error")
@@ -80,7 +79,7 @@ func TestSessionRefreshPreservesSIDOnTransientFailureAndCancels(t *testing.T) {
 		close(second)
 		<-ctx.Done()
 		return auth.LoginResult{}, ctx.Err()
-	}, auth.ClientAuthData{}, nil, time.Millisecond)
+	}, interval: time.Millisecond})
 	select {
 	case <-second:
 	case <-time.After(time.Second):
@@ -148,45 +147,32 @@ func TestConcurrentSessionSIDReaders(t *testing.T) {
 	wg.Wait()
 }
 
-func TestSessionInvalidExits(t *testing.T) {
-	if mode := os.Getenv("ZJU_CONNECT_TEST_INVALID_SESSION"); mode != "" {
-		parts := strings.Split(mode, ":")
-		payload := fmt.Sprintf(`{"code":%s,"message":"session rejected"}`, parts[1])
-		switch parts[0] {
-		case "refresh":
-			c := NewClient(ClientOptions{Session: SessionOptions{SID: "old"}})
-			c.startSessionRefresh(func(context.Context) (auth.LoginResult, error) {
-				return auth.LoginResult{}, fmt.Errorf("refresh rejected: %w", auth.ErrSessionInvalid)
-			}, auth.ClientAuthData{}, nil, time.Millisecond)
-			<-c.refreshDone
-		case "tcp":
-			_ = parseTCPTunnelAuthResponse(payload)
-		case "ip":
-			_ = parseIPAuthResponse([]byte(payload))
-		case "l3":
-			// Reject the session before retrying or looking up conntrack.
-			(&l3TunnelConn{}).handleAuthResp(authImmediateRetryStatus, []byte(payload))
+func TestSessionInvalidDeliveredToCaller(t *testing.T) {
+	c := NewClient(ClientOptions{Session: SessionOptions{SID: "old"}})
+	defer c.Close()
+	c.startSessionMonitor(sessionMonitor{refresh: func(context.Context) (auth.LoginResult, error) { return auth.LoginResult{}, auth.ErrSessionInvalid }, interval: time.Millisecond})
+	select {
+	case err := <-c.SessionFailure():
+		if !errors.Is(err, auth.ErrSessionInvalid) {
+			t.Fatal(err)
 		}
-		return
+	case <-time.After(time.Second):
+		t.Fatal("missing refresh failure")
 	}
-	for _, mode := range []string{"refresh:0", "tcp:10000004", "tcp:75500002", "ip:10000004", "ip:75500002", "l3:10000004", "l3:75500002"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSessionInvalidExits$")
-			cmd.Env = append(os.Environ(), "ZJU_CONNECT_TEST_INVALID_SESSION="+mode)
-			output, err := cmd.CombinedOutput()
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || ctx.Err() != nil {
-				t.Fatalf("expected exit code 1: %v, output: %s", err, output)
-			}
-			want := "aTrust session is invalid (code " + strings.Split(mode, ":")[1] + "): session rejected"
-			if mode == "refresh:0" {
-				want = "aTrust session maintenance failed: refresh rejected: " + auth.ErrSessionInvalid.Error()
-			}
-			if !strings.Contains(string(output), want) {
-				t.Fatalf("missing diagnostic %q: %s", want, output)
-			}
-		})
+	if sid, err := c.sessionSID(); sid != "" || !errors.Is(err, auth.ErrSessionInvalid) {
+		t.Fatalf("session still usable: %q %v", sid, err)
+	}
+	for _, code := range []int{10000004, 75500002} {
+		body := fmt.Sprintf(`{"code":%d,"message":"rejected"}`, code)
+		want := auth.ErrSessionInvalid
+		if code == 10000004 {
+			want = os.ErrPermission
+		}
+		if err := parseTCPTunnelAuthResponse(body); !errors.Is(err, want) || !strings.Contains(err.Error(), fmt.Sprint(code)) {
+			t.Fatalf("TCP code %d: %v", code, err)
+		}
+		if err := parseIPAuthResponse([]byte(body)); !errors.Is(err, want) || !strings.Contains(err.Error(), fmt.Sprint(code)) {
+			t.Fatalf("IP code %d: %v", code, err)
+		}
 	}
 }

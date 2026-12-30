@@ -1,20 +1,18 @@
 package dial
 
 import (
+	"context"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/internal/ipresource"
 	"github.com/mythologyli/zju-connect/log"
 	"github.com/mythologyli/zju-connect/resolve"
 	"github.com/mythologyli/zju-connect/stack"
-)
-
-import (
-	"context"
-	"errors"
 )
 
 // ErrACLDenied is returned by DialIPPort when the caller forced VPN routing
@@ -26,6 +24,7 @@ import (
 var ErrACLDenied = errors.New("destination not in sangfor IPResources whitelist (would trigger tunnel SHUTDOWN)")
 
 type Dialer struct {
+	resourceMu           sync.RWMutex
 	stack                stack.Stack
 	resolver             *resolve.Resolver
 	ipResources          []client.IPResource
@@ -69,25 +68,14 @@ func (d *Dialer) dialDirectHost(ctx context.Context, network, hostAddr string) (
 }
 
 func (d *Dialer) DialIPPort(ctx context.Context, network, ipAddr string) (net.Conn, error) {
-	hostAddr := ""
-	if _, hostAddrOK := ctx.Value(resolve.ContextKeyResolveHost).(string); hostAddrOK {
-		// hostAddr doesn't have port field at now
-		hostAddr = ctx.Value(resolve.ContextKeyResolveHost).(string)
-	}
-	parts := strings.Split(ipAddr, ":")
-	if len(parts) >= 2 {
-		// maybe need extra check for parts[len(parts)-1] is port or not?
-		hostAddr += ":" + parts[len(parts)-1]
-	}
-
-	// If addr is IPv6, use direct connection
-	if len(parts) > 2 {
-		return d.dialDirectIP(ctx, network, ipAddr, hostAddr)
-	}
-
 	ip, portStr, err := net.SplitHostPort(ipAddr)
 	if err != nil {
 		return nil, errors.New("Invalid address: " + ipAddr)
+	}
+
+	hostAddr := ""
+	if host, ok := ctx.Value(resolve.ContextKeyResolveHost).(string); ok && host != "" {
+		hostAddr = net.JoinHostPort(host, portStr)
 	}
 
 	port, err := strconv.Atoi(portStr)
@@ -95,6 +83,9 @@ func (d *Dialer) DialIPPort(ctx context.Context, network, ipAddr string) (net.Co
 		return nil, errors.New("Invalid port in address: " + ipAddr)
 	}
 
+	d.resourceMu.RLock()
+	index, hasIPPolicy := d.resourceIndex, d.ipResources != nil
+	d.resourceMu.RUnlock()
 	var useVPN = false
 	var target *net.IPAddr
 
@@ -112,26 +103,20 @@ func (d *Dialer) DialIPPort(ctx context.Context, network, ipAddr string) (net.Co
 	// Track whether dst:port matches any sangfor-issued resource. We always
 	// run both resource lookups (even if useVPN was already forced true by
 	// alwaysUseVPN) so we can enforce the server-side ACL client-side.
-	matchedResource := false
-
-	if res := ctx.Value(resolve.ContextKeyDomainResource); res != nil {
-		var resource client.DomainResource
-		var matched bool
-		switch resources := res.(type) {
-		case []client.DomainResource:
-			resource, matched = matchDomainResourceForTunnel(resources, network, port)
-		case client.DomainResource:
-			resource, matched = matchDomainResourceForTunnel([]client.DomainResource{resources}, network, port)
+	resource, matchedResource, excluded := domainRoute(ctx, network, port)
+	if excluded {
+		if d.alwaysUseVPN {
+			return nil, ErrACLDenied
 		}
-		if matched {
-			ctx = context.WithValue(ctx, resolve.ContextKeyDomainResource, resource)
-			useVPN = true
-			matchedResource = true
-		}
+		return d.dialDirectIP(ctx, network, ipAddr, hostAddr)
+	}
+	if matchedResource {
+		ctx = context.WithValue(ctx, resolve.ContextKeyDomainResource, resource)
+		useVPN = true
 	}
 
-	if !matchedResource && d.ipResources != nil {
-		if resource, matched := matchIPResourceForTunnel(d.resourceIndex, target.IP, network, port); matched {
+	if !matchedResource && hasIPPolicy {
+		if resource, matched := matchIPResourceForTunnel(index, target.IP, network, port); matched {
 			ctx = context.WithValue(ctx, resolve.ContextKeyIPResource, resource)
 			useVPN = true
 			matchedResource = true
@@ -146,7 +131,7 @@ func (d *Dialer) DialIPPort(ctx context.Context, network, ipAddr string) (net.Co
 	// Skipped when IPResources are unavailable (parse_resource=false), since
 	// we have no whitelist to enforce. An empty but non-nil slice still means
 	// resources were parsed and no IP destinations are allowed.
-	if useVPN && !matchedResource && d.ipResources != nil {
+	if useVPN && !matchedResource && hasIPPolicy {
 		log.Printf("ACL: refusing %s/%s — not in sangfor IPResources whitelist (would trigger tunnel SHUTDOWN)", ipAddr, network)
 		return nil, ErrACLDenied
 	}
@@ -173,6 +158,25 @@ func (d *Dialer) DialIPPort(ctx context.Context, network, ipAddr string) (net.Co
 	} else {
 		return d.dialDirectIP(ctx, network, ipAddr, hostAddr)
 	}
+}
+
+// Resolve puts the matched host rules in the context even on lookup failure.
+// Apply the same exclusions and port/protocol selection on both paths.
+func domainRoute(ctx context.Context, network string, port int) (resource client.DomainResource, matched, excluded bool) {
+	var rules []client.DomainResource
+	switch resources := ctx.Value(resolve.ContextKeyDomainResource).(type) {
+	case []client.DomainResource:
+		rules = resources
+	case client.DomainResource:
+		rules = []client.DomainResource{resources}
+	default:
+		return client.DomainResource{}, false, false
+	}
+	if client.DomainResourceExcluded(rules, network, port) {
+		return client.DomainResource{}, false, true
+	}
+	resource, matched = matchDomainResourceForTunnel(rules, network, port)
+	return resource, matched, false
 }
 
 func matchDomainResourceForTunnel(resources []client.DomainResource, network string, port int) (client.DomainResource, bool) {
@@ -203,8 +207,8 @@ func matchIPResourceForTunnel(index *ipresource.Index, target net.IP, network st
 }
 
 func (d *Dialer) Dial(ctx context.Context, network string, addr string) (net.Conn, error) {
-	// If addr is IPv6, use direct connection
-	if strings.Count(addr, ":") > 1 {
+	// Scoped IPv6 addresses select a local interface.
+	if scopedHost, _, err := net.SplitHostPort(addr); err == nil && strings.Contains(scopedHost, "%") {
 		return d.dialDirectIP(ctx, network, addr, "")
 	}
 
@@ -213,19 +217,39 @@ func (d *Dialer) Dial(ctx context.Context, network string, addr string) (net.Con
 		return d.dialDirectHost(ctx, network, addr)
 	}
 
-	var ip net.IP
-	if ip = net.ParseIP(host); ip == nil {
+	ip := net.ParseIP(host)
+	if ip == nil {
 		ctx, ip, err = d.resolver.Resolve(ctx, host)
-		if err != nil {
+		if err != nil || ip.To16() == nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			n, portErr := net.LookupPort(network, port)
+			if portErr != nil && (d.alwaysUseVPN || ctx.Value(resolve.ContextKeyDomainResource) != nil) {
+				return nil, portErr
+			}
+			_, matched, excluded := domainRoute(ctx, network, n)
+			if d.alwaysUseVPN && excluded {
+				return nil, ErrACLDenied
+			}
+			if d.alwaysUseVPN || matched {
+				if err == nil {
+					err = &net.DNSError{Err: "no IP address", Name: host, IsNotFound: true}
+				}
+				return nil, err
+			}
 			return d.dialDirectHost(ctx, network, addr)
-		}
-
-		if strings.Count(ip.String(), ":") > 0 {
-			return d.dialDirectIP(ctx, network, ip.String()+":"+port, addr)
 		}
 	}
 
-	return d.DialIPPort(ctx, network, ip.String()+":"+port)
+	return d.DialIPPort(ctx, network, net.JoinHostPort(ip.String(), port))
+}
+
+func (d *Dialer) UpdateIPResources(resources []client.IPResource) {
+	index := ipresource.New(resources)
+	d.resourceMu.Lock()
+	d.ipResources, d.resourceIndex = resources, index
+	d.resourceMu.Unlock()
 }
 
 func NewDialer(stack stack.Stack, resolver *resolve.Resolver, ipResources []client.IPResource, alwaysUseVPN bool, dialDirectProxy string) *Dialer {

@@ -8,6 +8,28 @@ import (
 	"github.com/mythologyli/zju-connect/client"
 )
 
+func TestParseResourceDistinguishesDomainAddresses(t *testing.T) {
+	const body = `{"data":{"appList":{"data":{"appInfo":[{"apps":[{
+		"id":"app","accessModel":"L3VPN","addressList":[
+			{"host":"one.example","port":"18081","protocol":"tcp","ip":["192.0.2.80","2001:db8::80"]},
+			{"host":"192.0.2.80","port":"18080","protocol":"tcp"},
+			{"host":"2001:db8::/64","port":"18080","protocol":"udp"}
+		]
+	}]}]}}}}`
+	c := &Client{}
+	if err := c.parseResource([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ipResources) != 4 {
+		t.Fatalf("IP rules = %v", c.ipResources)
+	}
+	for _, r := range c.ipResources {
+		if r.FromDomain != (r.PortMin == 18081) {
+			t.Errorf("incorrect IP rule origin: %+v", r)
+		}
+	}
+}
+
 func TestParseResourcePreservesMultipleRulesForDomain(t *testing.T) {
 	var policy ClientResource
 	appInfo := struct{ Apps []resourceApp }{}
@@ -151,5 +173,72 @@ func TestParseResourceIgnoresUnsupportedAccessModel(t *testing.T) {
 	}
 	if _, ok := c.resourceIndex.Match(net.ParseIP("10.0.0.42"), "tcp", 443); ok {
 		t.Fatal("unsupported access model unexpectedly became an L3VPN resource")
+	}
+}
+
+func TestParseResourcePortList(t *testing.T) {
+	var policy ClientResource
+	app := resourceApp{
+		ID: "multi", NodeGroupID: "group", AccessModel: "L3VPN", EnableTCPPrefL3: true,
+	}
+	for _, address := range []resourceAddress{
+		{Host: "internal.example", IP: []string{"10.0.0.1"}},
+		{Host: "10.0.0.2"},
+		{Host: "10.1.0.0/24"},
+		{Host: "10.2.0.1-10.2.0.9"},
+		{Host: "2001:db8:1::/124"},
+		{Host: "2001:db8:2::1-2001:db8:2::9"},
+		{Host: "six.example", IP: []string{"2001:db8::1"}},
+	} {
+		address.Protocol = "tcp"
+		address.Port = "1,80,443,8000-8002,65535"
+		app.AddressList = append(app.AddressList, address)
+	}
+	policy.Data.AppList.Data.AppInfo = append(policy.Data.AppList.Data.AppInfo, struct{ Apps []resourceApp }{[]resourceApp{app}})
+	data, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{}
+	if err := c.parseResource(data); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.dnsResource["internal.example"]; len(got) != 1 || !got[0].Equal(net.ParseIP("10.0.0.1")) {
+		t.Fatalf("static DNS addresses = %v, want one binding", got)
+	}
+	for _, port := range []int{1, 80, 443, 444, 7999, 8000, 8001, 8002, 8003, 65535} {
+		want := port != 444 && port != 7999 && port != 8003
+		domain, ok := client.MatchDomainResource(c.domainResources["internal.example"], "tcp", port)
+		if ok != want || ok && (domain.AppID != "multi" || domain.NodeGroupID != "group" || !domain.EnableTCPPrefL3) {
+			t.Errorf("domain port %d = (%+v, %t), want match %t", port, domain, ok, want)
+		}
+		for _, host := range []string{"10.0.0.1", "10.0.0.2", "10.1.0.42", "10.2.0.5", "2001:db8::1", "2001:db8:1::f", "2001:db8:2::7"} {
+			rule, ok := c.resourceIndex.Match(net.ParseIP(host), "tcp", port)
+			if ok != want || ok && (rule.AppID != "multi" || rule.NodeGroupID != "group" || !rule.EnableTCPPrefL3) {
+				t.Errorf("%s port %d = (%+v, %t), want match %t", host, port, rule, ok, want)
+			}
+		}
+	}
+}
+
+func TestParseResourcePortsRejectsInvalidListAsAUnit(t *testing.T) {
+	for _, ports := range []string{"", "80,", ",443", "80,broken", "80, 443", "80,0", "80,1-65536", "80,1-2-3", "80,-1"} {
+		if got := parseResourcePorts(ports); got != nil {
+			t.Errorf("parseResourcePorts(%q) = %v, want nil", ports, got)
+		}
+	}
+	if got := parseResourcePorts("443-80"); len(got) != 1 || got[0].min != 443 || got[0].max != 80 {
+		t.Errorf("reversed range was reordered or dropped: %v", got)
+	}
+}
+
+func TestRegressionDNSConfig(t *testing.T) {
+	var c Client
+	e := c.parseResource([]byte(`{"code":0,"data":{"appList":{"data":{"appInfo":[]}},"sdpPolicy":{"data":{"clientOption":{"dnsOption":{"enableV6":1,"firstDNSV6":"2001:db8::53","secondDNSV6":"2001:db8::54"}}}}}}`))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(c.dnsServers) != 2 || c.dnsServers[0] != "2001:db8::53" || c.dnsServers[1] != "2001:db8::54" {
+		t.Fatal(c.dnsServers)
 	}
 }

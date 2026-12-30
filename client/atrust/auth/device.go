@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 
@@ -23,127 +22,74 @@ func (s *Session) QueryDevice() (*QueryDeviceResult, error) {
 	params := WithSharedParams(url.Values{
 		"status": {"trust"}, // can be "trust" or "untrust" but no need
 	})
-	req, _ := http.NewRequest("GET", u+"?"+params.Encode(), nil)
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("Content-Type", "application/json;charset=utf-8")
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	resp, err := s.request(req)
+	req, err := http.NewRequest(http.MethodGet, u+"?"+params.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received query device: %s", string(body))
-
-	var re struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			SelfID        string `json:"selfId"`
-			DeviceTrusted bool   `json:"deviceTrusted"`
-		} `json:"data"`
-	}
-	err = json.Unmarshal(body, &re)
+	data, err := s.requestDevice(req)
 	if err != nil {
 		return nil, err
 	}
-	log.DebugPrintf("Parsed query device: %+v", re)
-
-	if re.Code != 0 {
-		log.Printf("queryDevice failed with code %d: %s", re.Code, re.Message)
-		return nil, fmt.Errorf("queryDevice failed with code %d: %s", re.Code, re.Message)
+	var state struct {
+		SelfID        string `json:"selfId"`
+		DeviceTrusted *bool  `json:"deviceTrusted"`
 	}
-
-	return &QueryDeviceResult{
-		SelfID:        re.Data.SelfID,
-		DeviceTrusted: re.Data.DeviceTrusted,
-	}, nil
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, err
+	}
+	if state.SelfID == "" || state.DeviceTrusted == nil {
+		return nil, fmt.Errorf("queryDevice response missing selfId or deviceTrusted")
+	}
+	return &QueryDeviceResult{SelfID: state.SelfID, DeviceTrusted: *state.DeviceTrusted}, nil
 }
 
 func (s *Session) TrustDevice(idList []string) error {
-	log.Println("Perform POST /passport/v1/security/trustDevice")
-
-	u := s.baseURL + "/passport/v1/security/trustDevice"
-	payload := map[string]interface{}{
-		"idList": idList,
-	}
-	bdy, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", u+"?"+WithSharedParams(nil).Encode(), bytes.NewReader(bdy))
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("Content-Type", "application/json;charset=utf-8")
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	resp, err := s.request(req)
-	if err != nil {
-		return err
-	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received trust device: %s", string(body))
-
-	var re struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	err = json.Unmarshal(body, &re)
-	if err != nil {
-		return err
-	}
-	log.DebugPrintf("Parsed trust device: %+v", re)
-
-	if re.Code != 0 {
-		log.Printf("trustDevice failed with code %d: %s", re.Code, re.Message)
-		return fmt.Errorf("trustDevice failed with code %d: %s", re.Code, re.Message)
-	}
-
-	return nil
+	return s.changeDeviceTrust("trustDevice", idList)
 }
 
 func (s *Session) UntrustDevice(idList []string) error {
-	log.Println("Perform POST /passport/v1/security/untrustDevice")
+	return s.changeDeviceTrust("untrustDevice", idList)
+}
 
-	u := s.baseURL + "/passport/v1/security/untrustDevice"
-	payload := map[string]interface{}{
-		"idList": idList,
+func (s *Session) changeDeviceTrust(action string, ids []string) error {
+	log.Printf("Perform POST /passport/v1/security/%s", action)
+	body, err := json.Marshal(map[string][]string{"idList": ids})
+	if err != nil {
+		return err
 	}
-	bdy, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", u+"?"+WithSharedParams(nil).Encode(), bytes.NewReader(bdy))
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("Content-Type", "application/json;charset=utf-8")
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	u := s.baseURL + "/passport/v1/security/" + action + "?" + WithSharedParams(nil).Encode()
+	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	_, err = s.requestDevice(req)
+	return err
+}
 
+func (s *Session) requestDevice(req *http.Request) (json.RawMessage, error) {
+	s.setAuthJSONHeaders(req)
 	resp, err := s.request(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-	log.DebugPrintf("Received untrust device: %s", string(body))
-
-	var re struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	err = json.Unmarshal(body, &re)
+	defer resp.Body.Close()
+	body, err := readOKResponse(resp)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	log.DebugPrintf("Parsed untrust device: %+v", re)
-
-	if re.Code != 0 {
-		log.Printf("untrustDevice failed with code %d: %s", re.Code, re.Message)
-		return fmt.Errorf("untrustDevice failed with code %d: %s", re.Code, re.Message)
+	var result struct {
+		Code    *int            `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	}
-
-	return nil
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, err
+	}
+	if result.Code == nil {
+		return nil, fmt.Errorf("%s response missing code", req.URL.Path)
+	}
+	if *result.Code != 0 {
+		return nil, fmt.Errorf("%s failed with code %d: %s", req.URL.Path, *result.Code, result.Message)
+	}
+	return result.Data, nil
 }

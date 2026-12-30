@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,7 +13,7 @@ import (
 )
 
 type bindAuthDeviceResponse struct {
-	Code    int                `json:"code"`
+	Code    *int               `json:"code"`
 	Message string             `json:"message"`
 	Data    bindAuthDeviceData `json:"data"`
 }
@@ -75,12 +74,18 @@ func (s *Session) bindAuthDevice() (authStep, error) {
 		return authStep{}, fmt.Errorf("need %d trusted device number(s), got %d", need, len(numbers))
 	}
 	unbindIDs := make([]string, 0, need)
+	seen := make(map[string]bool, need)
 	for _, number := range numbers {
 		index, err := strconv.Atoi(strings.TrimSpace(number))
 		if err != nil || index < 1 || index > len(result.Data.TrustedDeviceList) {
 			return authStep{}, fmt.Errorf("invalid trusted device number %q", number)
 		}
-		unbindIDs = append(unbindIDs, result.Data.TrustedDeviceList[index-1].ID)
+		id := result.Data.TrustedDeviceList[index-1].ID
+		if id == "" || seen[id] {
+			return authStep{}, fmt.Errorf("missing or duplicate trusted device ID for selection %q", number)
+		}
+		seen[id] = true
+		unbindIDs = append(unbindIDs, id)
 	}
 	unbindList, err := json.Marshal(unbindIDs)
 	if err != nil {
@@ -90,6 +95,9 @@ func (s *Session) bindAuthDevice() (authStep, error) {
 	result, err = s.requestBindAuthDevice(string(unbindList))
 	if err != nil {
 		return authStep{}, err
+	}
+	if result.Data.BindStatus == 1 {
+		return authStep{}, fmt.Errorf("device binding limit still applies after unbinding")
 	}
 	return authStepFromData(result.Data.authStepData), nil
 }
@@ -116,18 +124,21 @@ func (s *Session) requestBindAuthDevice(unbindList string) (bindAuthDeviceRespon
 		return bindAuthDeviceResponse{}, err
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := readOKResponse(resp)
 	if err != nil {
 		return bindAuthDeviceResponse{}, err
 	}
-	log.DebugPrintf("Received bindAuthDevice: %s", string(responseBody))
+	log.DebugPrintf("Received bindAuthDevice: %d bytes", len(responseBody))
 
 	var result bindAuthDeviceResponse
 	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return bindAuthDeviceResponse{}, err
 	}
-	if result.Code != 0 {
-		return bindAuthDeviceResponse{}, fmt.Errorf("bindAuthDevice failed with code %d: %s", result.Code, result.Message)
+	if result.Code == nil {
+		return bindAuthDeviceResponse{}, fmt.Errorf("requestBindAuthDevice response missing code")
+	}
+	if *result.Code != 0 {
+		return bindAuthDeviceResponse{}, fmt.Errorf("bindAuthDevice failed with code %d: %s", *result.Code, result.Message)
 	}
 	return result, nil
 }

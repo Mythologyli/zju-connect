@@ -5,17 +5,19 @@ package tun
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
+	"strconv"
 
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
+	"github.com/mythologyli/zju-connect/internal/tcprelay"
 	"github.com/mythologyli/zju-connect/log"
 	"github.com/mythologyli/zju-connect/resolve"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -106,7 +108,7 @@ func (s *Stack) CreateTCPListener() error {
 		tunEndpoint: s.endpoint,
 	}
 	s.tcpListenerStack = stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
 
@@ -114,6 +116,8 @@ func (s *Stack) CreateTCPListener() error {
 		return fmt.Errorf("error creating NIC %d: %v", NICID, err)
 	}
 	s.tcpListenerStack.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true)
+	s.tcpListenerStack.SetForwardingDefaultAndAllNICs(ipv6.ProtocolNumber, true)
+	s.tcpListenerStack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: NICID})
 	s.tcpListenerStack.SetPromiscuousMode(NICID, true)
 	s.tcpListenerStack.SetSpoofing(NICID, true)
 	s.tcpListenerStack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: NICID})
@@ -148,7 +152,18 @@ func (s *Stack) handleInboundConn(lConn net.Conn, targetIP string, targetPort ui
 		_ = lConn.Close()
 	}(lConn)
 
-	domain, resources, ok := s.ipPool.GetDomain(net.ParseIP(targetIP))
+	ip := net.ParseIP(targetIP)
+	domain, resources, ok, ambiguous := s.ipPool.LookupDomain(ip)
+	if ambiguous {
+		// DNS and policy can change after the SYN. Only an independent
+		// TCP tunnel rule can authorize this connection without a host.
+		s.policyMu.RLock()
+		allowed := s.matchesStaticTCPTunnel(ip, int(targetPort), ambiguous)
+		s.policyMu.RUnlock()
+		if !allowed {
+			return
+		}
+	}
 	ctx := context.Background()
 	if ok {
 		if resource, matched := client.MatchDomainResourceWhere(resources, "tcp", int(targetPort), func(resource client.DomainResource) bool {
@@ -160,7 +175,7 @@ func (s *Stack) handleInboundConn(lConn net.Conn, targetIP string, targetPort ui
 		}
 	}
 
-	targetAddr := fmt.Sprintf("%s:%d", targetIP, targetPort)
+	targetAddr := net.JoinHostPort(targetIP, strconv.Itoa(int(targetPort)))
 	log.Printf("%s -> VPN", targetAddr)
 	addr, err := net.ResolveTCPAddr("tcp", targetAddr)
 	if err != nil {
@@ -171,12 +186,5 @@ func (s *Stack) handleInboundConn(lConn net.Conn, targetIP string, targetPort ui
 		log.Printf("Error dialing remote TCP %s via tunnel: %v", targetAddr, err)
 		return
 	}
-	defer func(remoteConn net.Conn) {
-		_ = remoteConn.Close()
-	}(remoteConn)
-
-	errCh := make(chan error, 2)
-	go func() { _, err := io.Copy(remoteConn, lConn); errCh <- err }()
-	go func() { _, err := io.Copy(lConn, remoteConn); errCh <- err }()
-	<-errCh
+	tcprelay.Relay(lConn, remoteConn, lConn)
 }
