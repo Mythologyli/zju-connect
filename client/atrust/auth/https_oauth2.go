@@ -83,8 +83,8 @@ func validateHTTPSOauth2CallbackURL(callbackURL *url.URL) error {
 		return fmt.Errorf("invalid callback url: path not match")
 	}
 	queries := callbackURL.Query()
-	if queries.Get("code") == "" {
-		return fmt.Errorf("invalid callback url: code not found")
+	if queries.Get("code") == "" && queries.Get("ticket") == "" {
+		return fmt.Errorf("invalid callback url: code or ticket not found")
 	}
 	return nil
 }
